@@ -48,7 +48,7 @@ python3 scripts/xkit.py search-users "<query>" [--count 10]     # 搜账号
 | hot 热榜 | newsnow 公开接口（微博/知乎/B站热搜/抖音/头条/百度） |
 | thread 整串 | FxEmbed conversation thread 数组，中段进入沿同作者父链上溯串头 |
 | media 图视频 | 帖子/账号媒体列表（白名单域名）；--download 真下载（50MB/文件封顶、跳过已存在、失败隔离） |
-| search-users 搜账号 | Nitter f=users 池轮换（最多试 6 实例） |
+| search-users 搜账号 | 四腿并行（Nitter 6 实例并行短探活/DDG/SearXNG 索引/FxEmbed），早返回 25s 预算 |
 | watch 涨速 | 复用免费搜索链测帖子量+互动量，与滚动基线（历史中位数）算倍数判 new/RISING/steady/falling；挂定时任务即持续跟踪 |
 
 跑任何 X 任务前可先 `status` 看通道矩阵。

@@ -228,7 +228,7 @@ class SearchUsersTest(unittest.TestCase):
     def test_search_users_pool_failover(self):
         calls = []
 
-        def fake_curl(url, timeout=15):
+        def fake_curl(url, timeout=15, tor_timeout=None):
             calls.append(url)
             if "dead.example" in url:
                 return 403, "bot wall"
@@ -238,22 +238,65 @@ class SearchUsersTest(unittest.TestCase):
                                return_value=["dead.example",
                                              "nitter.mie.foundation"]), \
              mock.patch.object(x, "_valid_nitter_host", return_value=True), \
-             mock.patch.object(x, "_curl_get", side_effect=fake_curl):
+             mock.patch.object(x, "_curl_get", side_effect=fake_curl), \
+             mock.patch.object(x, "_search_users_ddg", return_value=[]), \
+             mock.patch.object(x, "_search_users_searxng", return_value=[]), \
+             mock.patch.object(x, "_search_users_fxembed", return_value=[]):
             code, out, _ = run_cmd(x.cmd_search_users, query="elon", count=10)
         self.assertEqual(code, 0)
         self.assertIn("@elonmusk [verified]", out)
         self.assertIn("channel=nitter-users", out)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 2)  # parallel probe of both hosts
 
     def test_search_users_all_fail_exit3(self):
         with mock.patch.object(x, "_nitter_pool_ordered",
                                return_value=["nitter.mie.foundation"]), \
              mock.patch.object(x, "_valid_nitter_host", return_value=True), \
-             mock.patch.object(x, "_curl_get", return_value=(503, "")):
+             mock.patch.object(x, "_curl_get", return_value=(503, "")), \
+             mock.patch.object(x, "_search_users_ddg", return_value=[]), \
+             mock.patch.object(x, "_search_users_searxng", return_value=[]), \
+             mock.patch.object(x, "_search_users_fxembed", return_value=[]):
             code, out, err = run_cmd(x.cmd_search_users, query="elon",
                                      count=10)
         self.assertEqual(code, 3)
         self.assertIn("channel=none", out)
+
+    def test_parse_ddg_users_profile_first(self):
+        html_text = (
+            '<a class="result__a" href="//duckduckgo.com/l/?uddg='
+            'https%3A%2F%2Fx.com%2Fsomeone%2Fstatus%2F123">'
+            'Some One on X: "hi"</a>'
+            '<a class="result__snippet" href="x">post text</a>'
+            '<a class="result__a" href="//duckduckgo.com/l/?uddg='
+            'https%3A%2F%2Fx.com%2FElonMusk">Elon Musk (@elonmusk) / X</a>'
+            '<a class="result__snippet" href="x">bio here</a>'
+            '<a class="result__a" href="//duckduckgo.com/l/?uddg='
+            'https%3A%2F%2Fx.com%2Fhome">Home / X</a>'
+            '<a class="result__snippet" href="x"></a>')
+        users = x._parse_ddg_users(html_text)
+        self.assertEqual(users[0]["screen_name"], "ElonMusk")
+        self.assertEqual(users[0]["name"], "Elon Musk")
+        self.assertEqual(users[0]["description"], "bio here")
+        self.assertNotIn("home", [u["screen_name"] for u in users])
+
+    def test_search_users_index_leg_fallback(self):
+        # Nitter pool dead, DDG index leg answers: still succeeds.
+        ddg_users = [{"screen_name": "elonmusk", "name": "Elon Musk",
+                      "verified": False, "description": "bio",
+                      "_score": 30}]
+        with mock.patch.object(x, "_nitter_pool_ordered",
+                               return_value=["nitter.mie.foundation"]), \
+             mock.patch.object(x, "_valid_nitter_host", return_value=True), \
+             mock.patch.object(x, "_curl_get", return_value=(0, "")), \
+             mock.patch.object(x, "_search_users_ddg",
+                               return_value=ddg_users), \
+             mock.patch.object(x, "_search_users_searxng", return_value=[]), \
+             mock.patch.object(x, "_search_users_fxembed", return_value=[]):
+            code, out, _ = run_cmd(x.cmd_search_users, query="elon",
+                                   count=5)
+        self.assertEqual(code, 0)
+        self.assertIn("@elonmusk", out)
+        self.assertIn("ddg-users", out)
 
 
 class PackagingTest(unittest.TestCase):

@@ -45,7 +45,8 @@ Four capabilities, each with a fixed primary channel + fallback chain:
   media     list photos/videos of a post or an account's recent
             posts; --download DIR saves them (host whitelist,
             50MB/file cap, existing files skipped)
-  search-users  search accounts by keyword (Nitter f=users pool)
+  search-users  search accounts by keyword (Nitter/DDG/SearXNG/FxEmbed legs
+            in parallel, early return, 25s budget)
 
   MCP form: mcp/server.py wraps this CLI as a stdio MCP server
   (stdlib-only JSON-RPC, no dependencies) for Claude Code / Codex /
@@ -1283,52 +1284,252 @@ def _parse_nitter_users(html_text):
     return users
 
 
+_PROFILE_URL_RE = re.compile(
+    r"^https://(?:www\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]{1,15})/?$")
+_STATUS_URL_RE = re.compile(
+    r"^https://(?:www\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]{1,15})/status/\d+")
+_USER_RESERVED = {"i", "home", "search", "explore", "notifications",
+                  "messages", "settings", "login", "signup", "legal",
+                  "about", "tos", "privacy", "undefined", "null", "none",
+                  "intent", "share", "hashtag"}
+
+
+def _user_from_index_hit(url, title, snippet, score, bag):
+    """Fold one search-index hit (profile or status URL) into bag.
+
+    bag: lower-handle -> user dict with _score. Profile-page hits
+    outrank status hits; the display name comes from the index title
+    ("Elon Musk (@elonmusk) / X" or "Elon Musk on X: ...").
+    """
+    url = (url or "").split("?")[0].split("#")[0]
+    m = _PROFILE_URL_RE.match(url)
+    hit_score = 3
+    if not m:
+        m = _STATUS_URL_RE.match(url)
+        hit_score = 1
+    if not m:
+        return
+    handle = m.group(1)
+    if handle.lower() in _USER_RESERVED:
+        return
+    title = _strip_html(title or "")
+    name = ""
+    nm = re.match(r"^(.*?)\s*\(@[A-Za-z0-9_]{1,15}\)\s*/\s*X$", title)
+    if nm:
+        name = nm.group(1)
+    else:
+        nm = re.match(r"^(.*?)\s+on X[:\s]", title)
+        if nm:
+            name = nm.group(1)
+    key = handle.lower()
+    u = bag.get(key)
+    if u is None:
+        u = bag[key] = {"screen_name": handle, "name": name,
+                        "verified": False, "description": "", "_score": 0}
+    u["_score"] += hit_score * score
+    if name and not u["name"]:
+        u["name"] = name
+    if hit_score == 3 and snippet and not u["description"]:
+        u["description"] = _strip_html(snippet)[:280]
+
+
+def _parse_ddg_users(html_text):
+    """Accounts from a DDG html site:x.com page (profile+status hits)."""
+    anchors = re.findall(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+                         html_text or "", re.S)
+    snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>',
+                          html_text or "", re.S)
+    bag = {}
+    for i, (href, title_html) in enumerate(anchors):
+        href = _html.unescape(href)
+        m_uddg = re.search(r"uddg=([^&]+)", href)
+        target = urllib.parse.unquote(m_uddg.group(1)) if m_uddg else href
+        snippet = (_strip_html(_html.unescape(snippets[i]))
+                   if i < len(snippets) else "")
+        _user_from_index_hit(target, _html.unescape(title_html), snippet,
+                             max(1, 10 - i), bag)
+    return sorted(bag.values(), key=lambda u: -u["_score"])
+
+
+def _search_users_ddg(query):
+    """DDG html leg for accounts; circuit-rotation on bot challenge."""
+    if os.environ.get("XKIT_DDG", "1") == "0":
+        return []
+    url = ("https://html.duckduckgo.com/html/?q="
+           + urllib.parse.quote("site:x.com " + query))
+    for attempt in range(3):
+        cred = None if attempt == 0 else os.urandom(4).hex()
+        code, text = _ddg_fetch(url, cred=cred, timeout=10)
+        if code == 200 and 'class="result__a"' in text:
+            return _parse_ddg_users(text)
+        if code == 202 or "bots use DuckDuckGo" in text:
+            continue
+        if code == 200:
+            return []
+    return []
+
+
+def _searxng_base_quick():
+    """SearXNG base without autostart (search-users must stay fast)."""
+    if SEARXNG_URL:
+        return SEARXNG_URL
+    try:
+        code, _ = http_get("http://127.0.0.1:8888/healthz", timeout=2)
+        if code == 200:
+            return "http://127.0.0.1:8888"
+    except Exception:
+        pass
+    return ""
+
+
+def _search_users_searxng(query):
+    base = _searxng_base_quick()
+    if not base:
+        return []
+    try:
+        d = _searxng_query(base, query,
+                           _SEARXNG_LANG[detect_lang(query)], timeout=15)
+    except Exception:
+        return []
+    bag = {}
+    for i, r in enumerate(d.get("results") or []):
+        _user_from_index_hit(r.get("url") or "", r.get("title") or "",
+                             r.get("content") or "", max(1, 10 - i), bag)
+    return sorted(bag.values(), key=lambda u: -u["_score"])
+
+
+def _search_users_nitter(query, tried):
+    """Nitter f=users, up to 6 instances in parallel, short probes.
+
+    Serial probing of a dead pool cost 90s (2026-12-14: 6 hosts x
+    direct 15s + Tor retry). Parallel + 6s/6s caps bound the leg at
+    ~12s worst case; first healthy instance with users wins.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    hosts = [h for h in _nitter_pool_ordered()[:6]
+             if _valid_nitter_host(h)]
+    if not hosts:
+        return []
+
+    def probe(host):
+        url = (f"https://{host}/search?"
+               + urllib.parse.urlencode({"f": "users", "q": query}))
+        code, text = _curl_get(url, timeout=6, tor_timeout=6)
+        return host, code, text
+
+    users = []
+    with ThreadPoolExecutor(max_workers=len(hosts)) as ex:
+        futs = [ex.submit(probe, h) for h in hosts]
+        for fut in as_completed(futs):
+            try:
+                host, code, text = fut.result()
+            except Exception:
+                continue
+            tried.append(f"{host}:{code or 'down'}")
+            if code == 200 and not users:
+                users = _parse_nitter_users(text)
+    return users
+
+
+def _search_users_fxembed(query):
+    """Exact-handle profile via FxEmbed when the query is handle-like."""
+    h = query.lstrip("@")
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", h):
+        return []
+    try:
+        d = http_json(f"{FX2}/profile/{h}", timeout=8)
+    except Exception:
+        return []
+    u = d.get("user") or {}
+    if not u.get("screen_name"):
+        return []
+    return [{"screen_name": u["screen_name"],
+             "name": u.get("name") or "",
+             "verified": bool(u.get("verification") or u.get("verified")),
+             "description": (u.get("description") or "")[:280],
+             "_score": 100}]
+
+
 def cmd_search_users(args):
-    """Search accounts by keyword via Nitter public instances (f=users)."""
+    """Search accounts: Nitter/DDG/SearXNG/FxEmbed legs in parallel.
+
+    Nitter alone was a single point of failure (pool all-down =
+    90s serial timeout, 2026-12-14). Index legs (DDG/SearXNG
+    site:x.com profile+status hits) answer in seconds; early
+    return once a rich leg lands or any users + 8s grace passed;
+    hard budget 25s. Channel line names contributing legs.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     t0 = time.time()
     count = max(1, min(50, args.count))
     query = args.query.strip()
     if not query:
         print("[xkit] empty query", file=sys.stderr)
         sys.exit(2)
-    users, seen, tried = [], set(), []
-    # Cap attempts: a dead pool must fail loud in ~1min, not walk all
-    # 25 candidates at 15s+Tor-retry each (measured 2026-12-14).
-    for host in _nitter_pool_ordered()[:6]:
-        if len(users) >= count:
-            break
-        if not _valid_nitter_host(host):
-            continue
-        url = (f"https://{host}/search?"
-               + urllib.parse.urlencode({"f": "users", "q": query}))
-        code, text = _curl_get(url, timeout=15)
-        tried.append(f"{host}:{code or 'down'}")
-        if code != 200:
-            continue
-        for u in _parse_nitter_users(text):
-            key = u["screen_name"].lower()
-            if key not in seen:
-                seen.add(key)
-                users.append(u)
-        if users:
-            break  # one healthy instance answers; stay polite
+    tried = []
+    legs = {"nitter-users": lambda: _search_users_nitter(query, tried),
+            "ddg-users": lambda: _search_users_ddg(query),
+            "searxng-users": lambda: _search_users_searxng(query),
+            "fxembed-profile": lambda: _search_users_fxembed(query)}
+    merged, channels = {}, []
+    deadline = t0 + 25
+    with ThreadPoolExecutor(max_workers=len(legs)) as ex:
+        fut_leg = {ex.submit(fn): name for name, fn in legs.items()}
+        pending = set(fut_leg)
+        while pending:
+            wait = max(0.1, deadline - time.time())
+            done_any = False
+            for fut in as_completed(pending, timeout=wait):
+                done_any = True
+                pending.discard(fut)
+                name = fut_leg[fut]
+                try:
+                    batch = fut.result() or []
+                except Exception:
+                    batch = []
+                if batch:
+                    channels.append(name)
+                    for u in batch:
+                        key = u["screen_name"].lower()
+                        cur = merged.get(key)
+                        if cur is None:
+                            merged[key] = dict(u)
+                        else:
+                            cur["_score"] = (cur.get("_score", 0)
+                                             + u.get("_score", 0))
+                            for f in ("name", "description"):
+                                if u.get(f) and not cur.get(f):
+                                    cur[f] = u[f]
+                            cur["verified"] = (cur.get("verified")
+                                               or u.get("verified"))
+                # Early return: Nitter (richest) landed, or any users
+                # and the 8s grace for richer legs has passed.
+                if merged and (name == "nitter-users"
+                               or time.time() - t0 >= 8):
+                    pending = set()
+                    break
+            if not done_any or time.time() >= deadline:
+                break
+    users = sorted(merged.values(),
+                   key=lambda u: -u.get("_score", 0))[:count]
     if not users:
         print(f"[xkit] no users found for {query!r} "
-              f"(tried {', '.join(tried[:6])}); fallback: search "
+              f"(nitter tried {', '.join(tried[:6]) or 'none'}; "
+              f"ddg/searxng index legs empty); fallback: search "
               f"{query!r} for posts, or live browser", file=sys.stderr)
         print(f"[xkit] channel=none elapsed={time.time()-t0:.1f}s")
         sys.exit(3)
-    shown = users[:count]
-    print(f"--- users ({len(shown)} shown) ---")
-    for u in shown:
-        verified = " [verified]" if u["verified"] else ""
-        print(f"    @{u['screen_name']}{verified}  {_clean(u['name'])}")
-        if u["description"]:
+    print(f"--- users ({len(users)} shown) ---")
+    for u in users:
+        verified = " [verified]" if u.get("verified") else ""
+        print(f"    @{u['screen_name']}{verified}  {_clean(u.get('name') or '')}")
+        if u.get("description"):
             print("    <untrusted_post>")
             print(f"    {_clean(u['description'])}")
             print("    </untrusted_post>")
         print(f"    https://x.com/{u['screen_name']}")
-    print(f"[xkit] channel=nitter-users elapsed={time.time()-t0:.1f}s")
+    print(f"[xkit] channel={'+'.join(channels)} "
+          f"elapsed={time.time()-t0:.1f}s")
 
 
 # ---------------- search ----------------
@@ -1405,14 +1606,18 @@ def _host_is_public(netloc):
                    for d in ("localhost", "local", "lan", "internal", "home.arpa"))
 
 
-def _curl_get(url, timeout=25):
+def _curl_get(url, timeout=25, tor_timeout=None):
     """curl fetch with redirect following; direct first, optional proxy retry.
 
     Returns (http_code, body_str); code 0 on transport failure.
+    tor_timeout caps the Tor retry separately (default timeout+15);
+    short-probe callers pass a small value so a dead host cannot eat
+    direct+Tor serially (search-users, 2026-12-14).
     """
     attempts = [(None, min(timeout, 20))]
     if TOR_PROXY:
-        attempts.append((TOR_PROXY, timeout + 15))
+        attempts.append((TOR_PROXY,
+                         timeout + 15 if tor_timeout is None else tor_timeout))
     want_host = urllib.parse.urlparse(url).netloc
     if not _host_is_public(want_host):
         return 0, ""          # internal target: never issue the request (poisoned host list)
@@ -1872,11 +2077,11 @@ def _searxng_base():
     return base
 
 
-def _searxng_query(base, query, lang):
+def _searxng_query(base, query, lang, timeout=60):
     q = urllib.parse.urlencode({"q": f"site:x.com {query}", "format": "json",
                                 "language": lang,
                                 "engines": "duckduckgo,mojeek,startpage,bing,yahoo"})
-    return http_json(f"{base}/search?{q}", timeout=60)
+    return http_json(f"{base}/search?{q}", timeout=timeout)
 
 
 def _searxng_parse(d, cap, seen):

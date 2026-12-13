@@ -47,7 +47,7 @@ python3 scripts/xkit.py search-users "<关键词>" [--count 10]     # 搜账号
 | batch 批量读帖 | 复用 read 通道链逐条读，顺序+间隔限速（默认 0.5s，上限 100 条），单条失败隔离不中断，末尾汇总 ok/fail |
 | thread 整串 | FxEmbed /2/conversation 的 thread 数组；从串中段进入时沿 replying_to 同作者父链上溯到串头；单帖诚实标注无串 |
 | media 图视频 | 帖子模式列 photos/videos（含引用帖，去重，媒体域名白名单）；账号模式 scrape 过滤带媒体帖；`--download 目录` 真下载（文件名消毒、单文件 50MB 封顶、已存在跳过、失败隔离计数） |
-| search-users 搜账号 | Nitter 公开实例 f=users（池子健康排序，最多试 6 个实例），handle/名字/认证/简介去重封顶 |
+| search-users 搜账号 | 四腿并行早返回：Nitter f=users（最多 6 实例并行短探活）+ DDG/SearXNG site:x.com 索引档案页 + FxEmbed 精确 handle，25s 预算，handle/名字/简介去重封顶 |
 | watch 涨速跟踪 | 复用免费搜索链测每词帖子量+互动量，与状态文件里的滚动基线（历史中位数）算倍数，判 new/RISING/steady/falling；状态默认 `~/.xkit_state.json`（`--state` 或 `XKIT_STATE` 可改），挂定时任务即持续跟踪 |
 
 ## Muse 安装
