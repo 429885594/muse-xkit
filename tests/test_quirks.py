@@ -34,7 +34,7 @@ class Quirks(unittest.TestCase):
         with patch.object(xkit, "scrape_fxembed", return_value=[post("alice"), post("bob")]):
             with redirect_stdout(buf):
                 xkit.cmd_scrape(args)
-        self.assertIn("2 posts (1 authored, 1 reposts)", buf.getvalue())
+        self.assertIn("(1 authored, 1 reposts)", buf.getvalue())
         self.assertIn("[repost by @alice]", buf.getvalue())
 
     def test_zero_comments_is_success(self):
@@ -52,7 +52,7 @@ class Quirks(unittest.TestCase):
         with patch.object(xkit, "http_json", return_value={"items": items}):
             with redirect_stdout(buf):
                 xkit.cmd_hot(args)
-        self.assertIn("(2 shown)", buf.getvalue())
+        self.assertIn("showing 2 of 30", buf.getvalue())
 
     def test_zero_count_rejected(self):
         with self.assertRaises(SystemExit) as cm:
