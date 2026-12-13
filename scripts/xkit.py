@@ -107,6 +107,7 @@ Environment variables (all optional):
                       for exercising the getdaytrends fallback)
 """
 import argparse
+from datetime import datetime
 import hashlib
 import html as _html
 import json
@@ -687,14 +688,22 @@ def _fx_statuses_page(url):
 
     Falls back to salvage parsing when the body is truncated JSON;
     raises only when neither a clean parse nor salvage yields data.
+    A non-200 status (HTTP or the body's own "code") raises HTTPError:
+    FxEmbed throws transient 404s with an empty results list, and the
+    direct fetch path returns that body instead of raising, so without
+    this check a transient empty page reads as end-of-timeline and
+    pagination silently stops mid-account (measured 2026-12-14).
     """
     try:
-        _, raw = http_get(url)
+        status, raw = http_get(url)
     except _TruncatedBody as tb:
         batch, cursor = _salvage_statuses(tb.body)
         if batch:
             return batch, cursor, True
         raise
+    if status and status >= 400:
+        raise urllib.error.HTTPError(url, status, "fxembed statuses error",
+                                     None, None)
     try:
         d = json.loads(raw.decode("utf-8", "replace"))
     except Exception:
@@ -702,15 +711,109 @@ def _fx_statuses_page(url):
         if batch:
             return batch, cursor, True
         raise
+    code = d.get("code")
+    if code and code != 200:
+        raise urllib.error.HTTPError(url, int(code), "fxembed statuses error",
+                                     None, None)
     return (d.get("results") or []), ((d.get("cursor") or {}).get("bottom")), False
 
 
-def scrape_fxembed(handle, count, include_replies):
+def _status_ts(s):
+    """Epoch seconds for a status dict, or None."""
+    ts = s.get("created_timestamp")
+    if isinstance(ts, (int, float)) and ts > 0:
+        return float(ts)
+    try:
+        return datetime.strptime(
+            s.get("created_at") or "", "%a %b %d %H:%M:%S %z %Y").timestamp()
+    except Exception:
+        return None
+
+
+def _fx_media_extras(handle, include_replies, oldest_ts, seen_ids, cap_pages):
+    """Authored media posts in [oldest_ts, ...] missing from the
+    statuses timeline. The statuses timeline is conversation-module
+    ordered, not chronological: an old post can resurface early while
+    a newer post's module sits pages past the count cut, leaving a
+    hole that the oldest output date disguises as continuous
+    coverage (measured 2026-12-14: Nov 30 post on page 27, Dec 6
+    video post on page 44, count=500 filled near page 25). The media
+    timeline is chronological and authored-only, so merging it fills
+    the media-post part of that hole. Best effort: any failure
+    returns what was gathered so far. Text-only posts can still be
+    missing; callers label that."""
+    extras, cursor = [], None
+    for _ in range(cap_pages):
+        batch, new_cursor, salvaged = [], None, False
+        for attempt in range(3):
+            q = {"count": 50}
+            if cursor:
+                q["cursor"] = cursor
+            try:
+                batch, new_cursor, salvaged = _fx_statuses_page(
+                    f"{FX2}/profile/{handle}/media?"
+                    f"{urllib.parse.urlencode(q)}")
+                if batch:
+                    break
+            except Exception:
+                batch = []
+            time.sleep(2)
+        if not batch:
+            break
+        page_oldest = None
+        for s in batch:
+            if not isinstance(s, dict) or s.get("type") not in (None, "status"):
+                continue
+            ts = _status_ts(s)
+            if ts is not None:
+                page_oldest = ts if page_oldest is None else min(page_oldest, ts)
+            sid = str(s.get("id") or "")
+            if not sid or sid in seen_ids:
+                continue
+            if ((s.get("author") or {}).get("screen_name") or "").lower() \
+                    != handle.lower():
+                continue
+            if not include_replies:
+                reply_to = (s.get("replying_to") or {}).get("screen_name")
+                if reply_to and reply_to.lower() != handle.lower():
+                    continue
+            if ts is not None and oldest_ts is not None and ts < oldest_ts:
+                continue
+            seen_ids.add(sid)
+            extras.append(s)
+        if salvaged or not new_cursor or new_cursor == cursor:
+            break  # salvaged cursor is not trusted (see scrape_fxembed)
+        if page_oldest is not None and oldest_ts is not None \
+                and page_oldest < oldest_ts:
+            break  # media walk passed the timeline's oldest post
+        cursor = new_cursor
+        time.sleep(0.5)
+    return extras
+
+def scrape_fxembed(handle, count, include_replies, meta=None,
+                   media_merge=False):
+    """Page the FxEmbed statuses timeline. Returns up to count posts.
+
+    Pagination honesty (2026-12-14 scrape-gap fix): a salvaged
+    (truncated/malformed) page never advances pagination on its own
+    cursor -- the items between the last salvaged object and that
+    cursor were never received, so trusting it skips them for good.
+    The same page is refetched at shrinking sizes until one arrives
+    whole; only a clean page's cursor advances, salvaged items are
+    merged in (deduped), and if no clean refetch lands, pagination
+    stops there instead of jumping. Empty pages are retried (a
+    transient empty page is not end-of-timeline), and a page whose
+    items are all filtered/duplicates does not end the walk while
+    the cursor still advances. meta, if given, receives
+    {"ended": reason, "pages": n} so callers can label coverage.
+    """
     posts, cursor = [], None
     seen_ids = set()
     max_pages = count // 10 + 10
     pages = 0
     page_size = min(50, count + 10)
+    ended = "count_reached"
+    no_new_streak = 0
     while len(posts) < count and pages < max_pages:
         pages += 1
         before = len(posts)
@@ -727,6 +830,12 @@ def scrape_fxembed(handle, count, include_replies):
             try:
                 batch, new_cursor, salvaged = _fx_statuses_page(url)
                 last_err = None
+                if not batch and attempt < 2:
+                    # Transient empty page (upstream hiccup), not
+                    # proof the timeline ended: refetch the same
+                    # cursor before believing it.
+                    time.sleep(2)
+                    continue
                 break
             except urllib.error.HTTPError:
                 # FxEmbed statuses throws transient 404s upstream
@@ -746,34 +855,53 @@ def scrape_fxembed(handle, count, include_replies):
                 print(f"[xkit] fxembed statuses: page failed after retries "
                       f"({str(last_err)[:120]}); keeping {len(posts)} posts "
                       f"already fetched", file=sys.stderr)
+                ended = "page_failed"
                 break
             raise last_err
         if salvaged:
             print(f"[xkit] fxembed statuses: salvaged {len(batch)} complete "
                   f"items from a truncated page for @{handle}", file=sys.stderr)
             page_size = max(10, page_size // 2)  # smaller pages truncate less
-            if not new_cursor and len(posts) + len(batch) < count:
-                # The cursor sits at the end of the body and was cut
-                # off; refetch the same page at shrinking sizes until
-                # one arrives whole (or salvages a cursor) and
-                # pagination can continue.
-                refetch_size = size
-                for _ in range(3):
-                    refetch_size = max(5, refetch_size // 2)
-                    q = {"count": refetch_size, "with_replies": "1"}
-                    if cursor:
-                        q["cursor"] = cursor
-                    try:
-                        batch2, cursor2, _ = _fx_statuses_page(
-                            f"{FX2}/profile/{handle}/statuses?"
-                            f"{urllib.parse.urlencode(q)}")
-                    except Exception:
-                        break  # keep the salvaged items; pagination ends
-                    if batch2:
-                        batch, new_cursor = batch2, cursor2
-                    if new_cursor or refetch_size <= 5:
-                        break
+            # Never trust a salvaged page's cursor (see docstring):
+            # refetch the same page at shrinking sizes until one
+            # arrives whole. Salvaged items merge into the clean
+            # page; extras past the clean cursor are deduped when
+            # the next page refetches them.
+            salvaged_batch = batch
+            batch, new_cursor = salvaged_batch, None
+            clean_refetch = False
+            refetch_size = size
+            for _ in range(4 if len(posts) + len(batch) < count else 0):
+                refetch_size = max(5, refetch_size // 2)
+                q = {"count": refetch_size, "with_replies": "1"}
+                if cursor:
+                    q["cursor"] = cursor
+                try:
+                    batch2, cursor2, salvaged2 = _fx_statuses_page(
+                        f"{FX2}/profile/{handle}/statuses?"
+                        f"{urllib.parse.urlencode(q)}")
+                except Exception:
+                    continue  # smaller still; salvaged items are kept
+                if not batch2:
+                    continue  # transient empty refetch; try smaller
+                have = {str(s.get("id") or "") for s in batch2
+                        if isinstance(s, dict)}
+                batch = list(batch2) + [s for s in salvaged_batch
+                                        if str(s.get("id") or "") not in have]
+                salvaged_batch = batch
+                if not salvaged2:
+                    clean_refetch = True
+                    new_cursor = cursor2  # clean page: cursor is safe
+                    break
+                if refetch_size <= 5:
+                    break
+            if (new_cursor is None and not clean_refetch
+                    and len(posts) + len(batch) < count):
+                # No clean refetch: keep the salvaged items and stop
+                # here rather than jump past the unreceived tail.
+                ended = "salvage_unrecovered"
         if not batch:
+            ended = "empty_page"
             break
         for s in batch:
             if not isinstance(s, dict) or s.get("type") not in (None, "status"):
@@ -788,10 +916,61 @@ def scrape_fxembed(handle, count, include_replies):
             if sid:
                 seen_ids.add(sid)
             posts.append(s)
-        if not new_cursor or new_cursor == cursor or len(posts) == before:
-            break  # no cursor, cursor not advancing, or page added nothing
+        if len(posts) >= count:
+            ended = "count_reached"
+            break
+        if ended == "salvage_unrecovered":
+            break
+        if not new_cursor:
+            ended = "cursor_exhausted"
+            break
+        if new_cursor == cursor:
+            ended = "cursor_not_advancing"
+            break
+        if len(posts) == before:
+            # Whole page filtered out or duplicates: the cursor is
+            # still advancing, so older posts may follow. Only a
+            # run of such pages ends the walk (loop guard).
+            no_new_streak += 1
+            if no_new_streak >= 3:
+                ended = "no_new_pages"
+                break
+        else:
+            no_new_streak = 0
         cursor = new_cursor
         time.sleep(0.5)
+    else:
+        if len(posts) < count:
+            ended = "page_cap"
+    if media_merge and posts:
+        # Fill the module-ordering hole with authored media posts
+        # (see _fx_media_extras), then order chronologically so the
+        # count cut drops the oldest posts, not a module tail.
+        stamps = [ts for ts in (_status_ts(s) for s in posts) if ts]
+        try:
+            extras = _fx_media_extras(
+                handle, include_replies, min(stamps) if stamps else None,
+                set(seen_ids), min(12, max(2, count // 50 + 2)))
+        except Exception:
+            extras = []
+        if meta is not None:
+            meta["media_recovered"] = len(extras)
+        # Recovered media posts ride on top of the requested count:
+        # they belonged in the timeline and module ordering squeezed
+        # them past the cut, so trimming them against count would
+        # re-drop exactly the posts the merge recovered (measured
+        # 2026-12-14: count=500 chronological cut reaches Dec 7,
+        # the recovered Dec 6 post fell off again). The note and
+        # channel label state the recovered number; returned may
+        # exceed requested by that many.
+        posts.sort(key=lambda s: _status_ts(s) or 0, reverse=True)
+        merged = posts[:count] + extras
+        merged.sort(key=lambda s: _status_ts(s) or 0, reverse=True)
+        if meta is not None:
+            meta.update({"ended": ended, "pages": pages})
+        return merged
+    if meta is not None:
+        meta.update({"ended": ended, "pages": pages})
     return posts[:count]
 
 
@@ -813,7 +992,7 @@ def scrape_rsshub(handle, count):
 
 
 
-def _scrape_note(handle, requested, posts, include_replies):
+def _scrape_note(handle, requested, posts, include_replies, meta=None):
     """One-line caliber note for scrape output: what was asked, what
     came back, and what the timeline actually contains. The fxembed
     statuses leg always fetches with_replies=1; by default replies to
@@ -831,6 +1010,15 @@ def _scrape_note(handle, requested, posts, include_replies):
     if len(posts) < requested:
         parts.append("fewer than requested (upstream pagination, "
                      "reply filtering, or truncated-page salvage)")
+    if meta is not None:
+        parts.append("module-ordered timeline; coverage may have holes")
+        if meta.get("media_recovered"):
+            parts.append(f"{meta['media_recovered']} authored media post(s) "
+                         "merged from media timeline")
+    ended = (meta or {}).get("ended")
+    if ended and ended not in ("count_reached", "cursor_exhausted"):
+        parts.append(f"pagination ended early ({ended}); "
+                     "coverage may have gaps")
     return "; ".join(parts), others
 
 def cmd_scrape(args):
@@ -839,11 +1027,15 @@ def cmd_scrape(args):
     if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", h):
         print(f"[xkit] invalid handle: {h!r}", file=sys.stderr)
         sys.exit(2)
-    posts, channel = [], None
+    posts, channel, meta = [], None, {}
     try:
-        posts = scrape_fxembed(h, args.count, args.include_replies)
+        posts = scrape_fxembed(
+            h, args.count, args.include_replies, meta=meta,
+            media_merge=os.environ.get("XKIT_SCRAPE_MEDIA_MERGE", "1") != "0")
         if posts:
             channel = "fxembed-statuses(with_replies=1)"
+            if meta.get("media_recovered"):
+                channel += f"+media-merge({meta['media_recovered']})"
     except Exception as e:
         print(f"[xkit] fxembed statuses failed: {str(e)[:160]}", file=sys.stderr)
     if not posts and RSSHUB:
@@ -857,7 +1049,9 @@ def cmd_scrape(args):
         print(f"[xkit] scrape failed for @{h} on all channels")
         print(f"[xkit] channel=none elapsed={time.time()-t0:.1f}s")
         sys.exit(3)
-    note, others = _scrape_note(h, args.count, posts, args.include_replies)
+    note, others = _scrape_note(h, args.count, posts, args.include_replies,
+                                meta=meta if channel and
+                                channel.startswith("fxembed") else None)
     posts = _annotate_scrape(posts, h)
     n_authored = sum(1 for q in posts if q["_xkit"]["authored_by_requested"])
     n_reposts = len(posts) - n_authored
@@ -869,7 +1063,8 @@ def cmd_scrape(args):
             "requested": args.count, "returned": len(posts),
             "counts": {"shown": len(posts), "authored": n_authored,
                        "reposts": n_reposts},
-            "other_authors": others, "note": note},
+            "other_authors": others, "note": note,
+            "pagination": meta or None},
             ensure_ascii=False, indent=2))
         print(f"[xkit] channel={channel} elapsed={time.time()-t0:.1f}s",
               file=sys.stderr)
