@@ -5,7 +5,7 @@ description: Read X (Twitter) without an API key or account cookies — read pos
 
 # muse-xkit — X 工具箱（Muse 技能包）
 
-免费免登录读 X：不用 X API 密钥、不用账号 cookie。统一入口 `scripts/xkit.py`，十二条命令各有主通道+回退链写死；另有零依赖 MCP 形态 `mcp/server.py`（12 工具，Claude Code/Codex/Cursor 配置见 README）；每条命令末尾打印 `[xkit] channel=... elapsed=...`，汇报结果时带上实际通道。
+免费免登录读 X：不用 X API 密钥、不用账号 cookie。统一入口 `scripts/xkit.py`，十五条命令各有主通道+回退链写死；另有零依赖 MCP 形态 `mcp/server.py`（15 工具，Claude Code/Codex/Cursor 配置见 README）；每条命令末尾打印 `[xkit] channel=... elapsed=...`，汇报结果时带上实际通道。
 
 ## 安装
 
@@ -18,7 +18,7 @@ python3 ~/workspace/custom-skills/muse-xkit/scripts/xkit.py status   # 先看通
 
 可选通道环境变量：`XKIT_SEARXNG_URL`（本地 SearXNG，需 JSON 输出；不设则自动探测 127.0.0.1:8888，`XKIT_SEARXNG_START_CMD` 指向启动脚本可自启、`XKIT_SEARXNG_AUTOSTART=0` 关闭）、`XKIT_EXA`（Exa 语义索引腿默认开，`=0` 关闭；`XKIT_EXA_API_KEY` 填免费 Key 抬匿名限流、`XKIT_EXA_MCP_URL` 换端点）、`XKIT_DDG`（DuckDuckGo html 直连腿默认开、经 Tor，`=0` 关闭；`XKIT_DDG_TOR` 改 Tor SOCKS 地址，默认 127.0.0.1:9050）、`XKIT_STARTPAGE`（Startpage 直连腿默认开、经 Tor，`=0` 关闭；`XKIT_STARTPAGE_TOR` 改 Tor 地址）、`XKIT_TAVILY`（Tavily 免 Key 腿，`=0` 关闭；`XKIT_TAVILY_API_KEY` 可选）、`XKIT_YOU`（You.com 免 Key 腿，`=0` 关闭）、`XKIT_RSSHUB_URL`（RSSHub）、`XKIT_TOR_PROXY`（SOCKS5 重试；不设时直连失败自动探测本机 Tor 127.0.0.1:9050 重试并标注，`XKIT_TOR_AUTOPROBE=0` 关闭）、`XKIT_STATUS_PROBE_CAP`（status 单探针封顶秒数，默认 20）、`XKIT_NITTER_HOSTS`（自定义 Nitter 实例表，钉死后池子不自动刷新）、`XKIT_NITTER_REFRESH`（`=0` 关 Nitter 池自动刷新）、`XKIT_STATE`（trends/watch 状态文件，默认 ~/.xkit_state.json）、`XKIT_WEIR_CMD` / `XKIT_SYNDICATION_CMD`（自备付费/助手通道）。不设就跳过，免费通道照常。
 
-## 十二条命令与回退链
+## 十五条命令与回退链
 
 ```bash
 python3 scripts/xkit.py status    # 通道健康矩阵
@@ -33,6 +33,9 @@ python3 scripts/xkit.py user <handle>                           # 账号资料
 python3 scripts/xkit.py followers <handle> [--count 20]         # 粉丝列表
 python3 scripts/xkit.py following <handle> [--count 20]         # 关注列表
 python3 scripts/xkit.py batch <文件|-> [--delay 0.5]            # 批量读帖
+python3 scripts/xkit.py thread <url> [--count 50]               # 作者整串
+python3 scripts/xkit.py media <url|handle> [--download 目录]    # 图视频列表/下载
+python3 scripts/xkit.py search-users "<query>" [--count 10]     # 搜账号
 ```
 
 | 能力 | 通道链（失败落下一条） |
@@ -43,6 +46,9 @@ python3 scripts/xkit.py batch <文件|-> [--delay 0.5]            # 批量读帖
 | search 搜索 | 七腿并行合并（v2.4 中文专项：SearXNG 中文变体查询+DDG kl=cn-zh 变体+FxEmbed v1 互动回填+中文热度排序）：Nitter 公开实例（真 X 搜索，池子自刷新+健康探针+查询分解+分页）∥ 本地 SearXNG site:x.com（语言自动检测）∥ DuckDuckGo html 直连 site:x.com（经 Tor，status+article 双收）∥ Startpage 直连 site:x.com（经 Tor，Anubis PoW 本地解，独有索引）∥ Tavily 免 Key 搜索 API（keyless 头，中文召回最强）∥ You.com 免 Key MCP 搜索（/mcp/free，新鲜度最好）∥ Exa 托管 MCP 语义索引腿（经 Nitter 镜像 status 页召回，匿名限流）；按优先级桶 [Nitter 全词] > [SearXNG] > [DDG] > [Startpage] > [Tavily] > [You] > [Exa] > [Nitter 部分] 合并去重，上限 3*count+10 → FxEmbed /2/search → 可选 Grok x_search → 可选 Weir → 网页搜索 site:x.com 兜底 |
 | trends 趋势榜 | FxEmbed /2/trends 全球榜 → trends24.in 地区页（带发帖量）→ getdaytrends.com 备腿（失败/条数不足时落，量为 K 级约数）；每次运行快照入状态文件，输出 ▲/▼/NEW 与掉榜名单 |
 | hot 热榜 | newsnow 公开接口（微博/知乎/B站热搜/抖音/头条/百度） |
+| thread 整串 | FxEmbed conversation thread 数组，中段进入沿同作者父链上溯串头 |
+| media 图视频 | 帖子/账号媒体列表（白名单域名）；--download 真下载（50MB/文件封顶、跳过已存在、失败隔离） |
+| search-users 搜账号 | Nitter f=users 池轮换（最多试 6 实例） |
 | watch 涨速 | 复用免费搜索链测帖子量+互动量，与滚动基线（历史中位数）算倍数判 new/RISING/steady/falling；挂定时任务即持续跟踪 |
 
 跑任何 X 任务前可先 `status` 看通道矩阵。
@@ -53,7 +59,7 @@ python3 scripts/xkit.py batch <文件|-> [--delay 0.5]            # 批量读帖
 2. 用户问「X 上大家怎么说」→ `search`（免费优先链；输出标明实际通道与所耗池）；脚本全弱时如实报，并用网页搜索 site:x.com 补，结果标注来源。
 3. 找帖再深挖：`search` 出帖子链接后用 `read`/`comments` 读全文与评论区。
 4. 用户问「现在什么火 / X 趋势 / 热点」→ `trends`；中文平台热榜 → `hot`；「盯这个词热不热 / 在升温吗」→ `watch`（连续跑才有涨速，状态在 ~/.xkit_state.json）。
-5. 问账号资料/粉丝/关注 → `user`/`followers`/`following`（上游无数据时如实报，不编）；一批链接要读 → `batch`。
+5. 问账号资料/粉丝/关注 → `user`/`followers`/`following`（上游无数据时如实报，不编）；一批链接要读 → `batch`；要整串 → `thread`；要图/视频 → `media`（下载加 `--download 目录`）；找账号 → `search-users`。
 
 ## 通道事实（2026-12-11 实测）
 

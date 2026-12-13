@@ -40,6 +40,12 @@ Four capabilities, each with a fixed primary channel + fallback chain:
   following same for /following; upstream gaps fail loud
   batch     read many post links from a file (or stdin with '-'),
             sequential with a delay, one failure never stops the rest
+  thread    full author thread chain for one post
+            (FxEmbed conversation thread array)
+  media     list photos/videos of a post or an account's recent
+            posts; --download DIR saves them (host whitelist,
+            50MB/file cap, existing files skipped)
+  search-users  search accounts by keyword (Nitter f=users pool)
 
   MCP form: mcp/server.py wraps this CLI as a stdio MCP server
   (stdlib-only JSON-RPC, no dependencies) for Claude Code / Codex /
@@ -1037,6 +1043,292 @@ def cmd_batch(args):
     print(f"[xkit] batch ok={ok} fail={fail} elapsed={time.time()-t0:.1f}s")
     if ok == 0:
         sys.exit(3)
+
+
+# ---------------- thread / media / search-users (v2.9) ----------------
+
+def cmd_thread(args):
+    """Full author thread for one post (FxEmbed conversation thread)."""
+    t0 = time.time()
+    handle, tid = parse_ref(args.url)
+    if not tid:
+        print(f"error: could not parse a tweet id from: {args.url!r}")
+        sys.exit(2)
+    count = max(1, min(200, args.count))
+    try:
+        d = http_json(f"{FX2}/conversation/{tid}?count=50")
+    except Exception as e:
+        print(f"[xkit] fxembed conversation failed: {str(e)[:160]}",
+              file=sys.stderr)
+        s, channel, errs = _read_one(tid, handle)
+        for err in errs:
+            print(f"[xkit] {err}", file=sys.stderr)
+        if s is not None:
+            print("--- thread (1 post; conversation channel failed, "
+                  "root only) ---")
+            print_status_full(s)
+            print(f"[xkit] channel={channel} elapsed={time.time()-t0:.1f}s")
+            return
+        print("[xkit] thread unavailable via public channels; "
+              "fallback: live browser")
+        print(f"[xkit] channel=none elapsed={time.time()-t0:.1f}s")
+        sys.exit(3)
+    thread = [s for s in (d.get("thread") or []) if isinstance(s, dict)]
+    root = d.get("status")
+    if not thread and isinstance(root, dict) and root.get("text") is not None:
+        thread = [root]
+    # Mid-thread entry: FxEmbed's thread array starts at the given
+    # post, so walk replying_to parents (same author only) to reach
+    # the true thread head.
+    walked = False
+    if thread:
+        author = ((thread[0].get("author") or {}).get("screen_name")
+                  or "").lower()
+        parents, seen, cur = [], {_sid(thread[0].get("id"))}, thread[0]
+        while len(parents) + len(thread) < count:
+            rt = cur.get("replying_to") or {}
+            pid = _sid(rt.get("status"))
+            if (pid == "?" or pid in seen
+                    or (rt.get("screen_name") or "").lower() != author):
+                break
+            parent, _ch, _errs = _read_one(pid, author)
+            if parent is None:
+                break
+            parents.append(parent)
+            seen.add(pid)
+            cur = parent
+            walked = True
+        if parents:
+            thread = list(reversed(parents)) + thread
+    if not thread:
+        print("[xkit] thread empty via public channels; "
+              "fallback: live browser")
+        print(f"[xkit] channel=none elapsed={time.time()-t0:.1f}s")
+        sys.exit(3)
+    shown = thread[:count]
+    note = "" if len(thread) > 1 else "; single post, no thread chain"
+    print(f"--- thread ({len(shown)} of {len(thread)} shown{note}) ---")
+    for i, s in enumerate(shown, 1):
+        print(f"[{i}/{len(shown)}] " + status_line(s))
+        media = s.get("media") or {}
+        for ph in media.get("photos") or []:
+            u = _media_url(ph.get("url", ""))
+            if u:
+                print(f"    [photo] {u}")
+        for v in media.get("videos") or []:
+            u = _media_url(v.get("url", ""))
+            if u:
+                print(f"    [video] {u}")
+        print()
+    if len(thread) > count:
+        print("(more thread posts available; raise --count)")
+    print(f"[xkit] channel=fxembed-conversation-thread"
+          f"{'+parent-walk' if walked else ''} "
+          f"elapsed={time.time()-t0:.1f}s")
+
+
+def _status_media(s):
+    """[(kind, url)] for a status incl. its quote, host-whitelisted, deduped."""
+    out, seen = [], set()
+    for node in (s, s.get("quote") or {}):
+        if not isinstance(node, dict):
+            continue
+        media = node.get("media") or {}
+        for kind, key in (("photo", "photos"), ("video", "videos")):
+            for item in media.get(key) or []:
+                if not isinstance(item, dict):
+                    continue
+                u = _media_url(item.get("url", ""))
+                if u and u not in seen:
+                    seen.add(u)
+                    out.append((kind, u))
+    return out
+
+
+_MEDIA_MAX_BYTES = 50_000_000
+
+
+def _media_filename(sid, idx, kind, url):
+    ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower()
+    if not re.fullmatch(r"\.[a-z0-9]{2,5}", ext or ""):
+        ext = ".mp4" if kind == "video" else ".jpg"
+    safe_sid = sid if re.fullmatch(r"\d{1,25}", str(sid or "")) else "post"
+    return f"{safe_sid}-{idx}{ext}"
+
+
+def _download_media(url, dest, timeout=120):
+    """Stream one whitelisted media URL to dest. Returns bytes written.
+    Raises on non-whitelist host, oversize, or transport failure;
+    partial files are removed so a retry never sees a stub as done."""
+    if not _media_url(url):
+        raise ValueError("media url not on whitelist")
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    total = 0
+    tmp = dest + ".part"
+    try:
+        with _OPENER.open(req, timeout=30) as r, open(tmp, "wb") as f:
+            deadline = time.monotonic() + timeout
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("media download deadline exceeded")
+                chunk = r.read1(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MEDIA_MAX_BYTES:
+                    raise ValueError(
+                        f"media exceeds {_MEDIA_MAX_BYTES} bytes cap")
+                f.write(chunk)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return total
+
+
+def cmd_media(args):
+    """List (and optionally download) photos/videos of a post or account."""
+    t0 = time.time()
+    count = max(1, min(200, args.count))
+    handle, tid = parse_ref(args.target)
+    posts, channel = [], None
+    if tid:
+        s, channel, errs = _read_one(tid, handle)
+        for e in errs:
+            print(f"[xkit] {e}", file=sys.stderr)
+        if s is None:
+            print("[xkit] post unavailable via public channels; "
+                  "fallback: live browser")
+            print(f"[xkit] channel=none elapsed={time.time()-t0:.1f}s")
+            sys.exit(3)
+        posts = [s]
+    else:
+        h = _parse_handle(args.target)
+        if not h:
+            print(f"[xkit] invalid post link or handle: {args.target!r}",
+                  file=sys.stderr)
+            sys.exit(2)
+        try:
+            # Fetch extra: only media-bearing posts are shown.
+            posts = scrape_fxembed(h, min(200, count * 3), False)
+            channel = "fxembed-statuses(media-filter)"
+        except Exception as e:
+            print(f"[xkit] fxembed statuses failed: {str(e)[:160]}",
+                  file=sys.stderr)
+            print(f"[xkit] media list unavailable for @{h}; "
+                  f"fallback: scrape {h} or live browser")
+            print(f"[xkit] channel=none elapsed={time.time()-t0:.1f}s")
+            sys.exit(3)
+        posts = [s for s in posts if _status_media(s)][:count]
+    items = []  # (sid, kind, url)
+    for s in posts:
+        for kind, u in _status_media(s):
+            items.append((_sid(s.get("id")), kind, u))
+    if not items:
+        print("(no photos/videos found)")
+        print(f"[xkit] channel={channel} elapsed={time.time()-t0:.1f}s")
+        return
+    print(f"--- media ({len(items)} item(s) from {len(posts)} post(s)) ---")
+    for sid, kind, u in items:
+        print(f"    [{kind}] ({sid}) {u}")
+    if args.download:
+        os.makedirs(args.download, exist_ok=True)
+        ok = skip = fail = 0
+        for i, (sid, kind, u) in enumerate(items, 1):
+            name = _media_filename(sid, i, kind, u)
+            dest = os.path.join(args.download, name)
+            if os.path.exists(dest) and os.path.getsize(dest) > 0:
+                print(f"    [skip exists] {name}")
+                skip += 1
+                continue
+            try:
+                n = _download_media(u, dest)
+                print(f"    [saved] {name} ({n} bytes)")
+                ok += 1
+            except Exception as e:
+                print(f"    [failed] {name}: {str(e)[:120]}",
+                      file=sys.stderr)
+                fail += 1
+        print(f"[xkit] download ok={ok} skip={skip} fail={fail} "
+              f"dir={args.download}")
+        if ok == 0 and skip == 0:
+            sys.exit(3)
+    print(f"[xkit] channel={channel} elapsed={time.time()-t0:.1f}s")
+
+
+def _parse_nitter_users(html_text):
+    """Parse a Nitter f=users result page into user dicts."""
+    users = []
+    for block in re.split(r'class="timeline-item"', html_text or "")[1:]:
+        m = re.search(r'data-username="([A-Za-z0-9_]{1,15})"', block)
+        if not m:
+            # data-username sits on the timeline-item tag itself, which
+            # the split consumed; fall back to the username anchor.
+            m = re.search(r'class="username"[^>]*>@([A-Za-z0-9_]{1,15})<',
+                          block)
+        if not m:
+            continue
+        name_m = re.search(r'class="fullname"[^>]*>([^<]*)<', block)
+        bio_m = re.search(r'class="tweet-content[^"]*"[^>]*>(.*?)</div>',
+                          block, re.S)
+        users.append({
+            "screen_name": m.group(1),
+            "name": _strip_html(name_m.group(1)) if name_m else "",
+            "verified": "verified-icon" in block,
+            "description": _strip_html(bio_m.group(1)) if bio_m else "",
+        })
+    return users
+
+
+def cmd_search_users(args):
+    """Search accounts by keyword via Nitter public instances (f=users)."""
+    t0 = time.time()
+    count = max(1, min(50, args.count))
+    query = args.query.strip()
+    if not query:
+        print("[xkit] empty query", file=sys.stderr)
+        sys.exit(2)
+    users, seen, tried = [], set(), []
+    # Cap attempts: a dead pool must fail loud in ~1min, not walk all
+    # 25 candidates at 15s+Tor-retry each (measured 2026-12-14).
+    for host in _nitter_pool_ordered()[:6]:
+        if len(users) >= count:
+            break
+        if not _valid_nitter_host(host):
+            continue
+        url = (f"https://{host}/search?"
+               + urllib.parse.urlencode({"f": "users", "q": query}))
+        code, text = _curl_get(url, timeout=15)
+        tried.append(f"{host}:{code or 'down'}")
+        if code != 200:
+            continue
+        for u in _parse_nitter_users(text):
+            key = u["screen_name"].lower()
+            if key not in seen:
+                seen.add(key)
+                users.append(u)
+        if users:
+            break  # one healthy instance answers; stay polite
+    if not users:
+        print(f"[xkit] no users found for {query!r} "
+              f"(tried {', '.join(tried[:6])}); fallback: search "
+              f"{query!r} for posts, or live browser", file=sys.stderr)
+        print(f"[xkit] channel=none elapsed={time.time()-t0:.1f}s")
+        sys.exit(3)
+    shown = users[:count]
+    print(f"--- users ({len(shown)} shown) ---")
+    for u in shown:
+        verified = " [verified]" if u["verified"] else ""
+        print(f"    @{u['screen_name']}{verified}  {_clean(u['name'])}")
+        if u["description"]:
+            print("    <untrusted_post>")
+            print(f"    {_clean(u['description'])}")
+            print("    </untrusted_post>")
+        print(f"    https://x.com/{u['screen_name']}")
+    print(f"[xkit] channel=nitter-users elapsed={time.time()-t0:.1f}s")
 
 
 # ---------------- search ----------------
@@ -2329,7 +2621,7 @@ def _tor_curl_post(url, payload, headers, timeout=30):
     cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
            "--max-filesize", str(MAX_BODY),
            "--proxy", f"socks5h://{cred}:x@{addr}",
-           "-X", "POST", url, "-A", "xkit/2.8",
+           "-X", "POST", url, "-A", "xkit/2.9",
            "-w", "\n%{http_code}"]
     for h in headers:
         cmd += ["-H", h]
@@ -3544,6 +3836,9 @@ def main():
     p = sub.add_parser("user"); p.add_argument("handle"); p.set_defaults(fn=cmd_user)
     p = sub.add_parser("followers"); p.add_argument("handle"); p.add_argument("--count", type=int, default=20); p.set_defaults(fn=cmd_followers)
     p = sub.add_parser("following"); p.add_argument("handle"); p.add_argument("--count", type=int, default=20); p.set_defaults(fn=cmd_following)
+    p = sub.add_parser("thread"); p.add_argument("url"); p.add_argument("--count", type=int, default=50); p.set_defaults(fn=cmd_thread)
+    p = sub.add_parser("media"); p.add_argument("target", help="post link/id, or @handle for recent media posts"); p.add_argument("--count", type=int, default=20); p.add_argument("--download", default=None, metavar="DIR"); p.set_defaults(fn=cmd_media)
+    p = sub.add_parser("search-users"); p.add_argument("query"); p.add_argument("--count", type=int, default=10); p.set_defaults(fn=cmd_search_users)
     p = sub.add_parser("batch"); p.add_argument("file", help="file with one post link per line, or - for stdin"); p.add_argument("--delay", type=float, default=0.5); p.set_defaults(fn=cmd_batch)
     args = ap.parse_args()
     _validate_positive("count", getattr(args, "count", None))

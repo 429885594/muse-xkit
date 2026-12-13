@@ -18,7 +18,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 XKIT = os.path.join(ROOT, "scripts", "xkit.py")
-VERSION = "2.8.0"
+VERSION = "2.9.0"
 MAX_OUTPUT = 100_000  # chars returned to the client per tool call
 
 # name -> (description, inputSchema properties, required, argv builder, timeout)
@@ -128,6 +128,29 @@ TOOLS = {
                     str(max(0.0, min(10.0, float(a.get("delay") or 0.5))))],
                    "\n".join(u for u in (a.get("urls") or [])
                              if isinstance(u, str))[:50_000]), 900),
+    "xkit_thread": (
+        "Full author thread chain for one post (FxEmbed conversation).",
+        {"url": {"type": "string"},
+         "count": {"type": "integer", "description": "max thread posts (default 50)"}},
+        ["url"],
+        lambda a: (["thread", _str(a.get("url")),
+                    "--count", str(_clamp(a.get("count"), 1, 200, 50))], None), 180),
+    "xkit_media": (
+        "List photos/videos of a post, or of an account's recent media "
+        "posts (target = post URL/id or @handle). Listing only over MCP; "
+        "use the CLI --download DIR to save files.",
+        {"target": {"type": "string"},
+         "count": {"type": "integer", "description": "max posts for handle mode (default 20)"}},
+        ["target"],
+        lambda a: (["media", _str(a.get("target")),
+                    "--count", str(_clamp(a.get("count"), 1, 200, 20))], None), 300),
+    "xkit_search_users": (
+        "Search X accounts by keyword (Nitter public instances, no login).",
+        {"query": {"type": "string"},
+         "count": {"type": "integer", "description": "max users (default 10)"}},
+        ["query"],
+        lambda a: (["search-users", _str(a.get("query")),
+                    "--count", str(_clamp(a.get("count"), 1, 50, 10))], None), 240),
 }
 
 
