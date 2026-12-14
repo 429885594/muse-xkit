@@ -589,8 +589,9 @@ def _clean_external_link(link):
     netloc = f"[{host}]" if ":" in host else host
     if port:
         netloc = f"{netloc}:{port}"
+    # Some servers treat semicolon as a parameter separator, so split on it too.
     params = [(k, v) for k, v in urllib.parse.parse_qsl(
-        u.query, keep_blank_values=True)
+        u.query.replace(";", "&"), keep_blank_values=True)
         if not _sensitive_param(k)]
     return urllib.parse.urlunparse(
         (u.scheme, netloc, u.path, "", urllib.parse.urlencode(params), ""))

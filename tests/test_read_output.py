@@ -54,6 +54,13 @@ class ExternalLinksPrivacyTests(unittest.TestCase):
         self.assertEqual(xkit.external_links(text),
                          ["https://example.com/path?ok=1"])
 
+    def test_semicolon_separated_sensitive_params_stripped(self):
+        text = "https://example.com/path?a=1;token=secret&ok=2"
+        self.assertEqual(xkit.external_links(text),
+                         ["https://example.com/path?a=1&ok=2"])
+        encoded = "https://example.com/?q=a%3Bb&ok=1"
+        self.assertEqual(xkit.external_links(encoded), [encoded])
+
     def test_similar_harmless_params_kept(self):
         text = "https://example.com/?monkey=banana&author=bob&tokenizer=x"
         self.assertEqual(xkit.external_links(text), [text])
