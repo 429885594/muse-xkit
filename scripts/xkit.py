@@ -326,6 +326,19 @@ def _tor_autoprobe():
     return found
 
 
+def _curl_header_config(headers):
+    """Build curl `-K -` stdin config lines for headers so secrets (API keys)
+    are passed over stdin instead of appearing in argv / process listings."""
+    lines = []
+    for h in headers:
+        s = str(h)
+        if any(c in s for c in ("\r", "\n", "\x00")):
+            raise ValueError("header contains control characters")
+        esc = s.replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'header = "{esc}"')
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
 def http_get(url, timeout=30):
     # When a Tor retry is known to be available (configured, or
     # auto-detected earlier in this process), do not let a dead
@@ -354,8 +367,8 @@ def http_get(url, timeout=30):
             proxy_arg = ["--proxy", f"socks5h://{os.urandom(4).hex()}:x@{proxy}"]
         p = subprocess.run(["curl", "-s", "-m", str(timeout)] + proxy_arg +
                            ["--proto", "=https", "--proto-redir", "=https",
-                            "--max-filesize", str(MAX_BODY),
-                            "-A", UA, "-w", "\n%{http_code}", url],
+                            "--globoff", "--max-filesize", str(MAX_BODY),
+                            "-A", UA, "-w", "\n%{http_code}", "--", url],
                            capture_output=True, timeout=timeout + 10)
         body, _, code = p.stdout.rpartition(b"\n")
         if p.returncode != 0 or not code.strip().isdigit() or int(code) >= 400:
@@ -437,9 +450,15 @@ _MEDIA_HOSTS = {"pbs.twimg.com", "video.twimg.com", "abs.twimg.com"}
 
 def _media_url(value):
     """Return the URL only if it is https on a known X media host."""
-    u = urllib.parse.urlparse(str(value or ""))
+    v = str(value or "").strip()
+    if not v or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in v):
+        return ""
+    try:
+        u = urllib.parse.urlparse(v)
+    except ValueError:
+        return ""
     if u.scheme == "https" and u.netloc.lower() in _MEDIA_HOSTS:
-        return _clean(value)
+        return _clean(v)
     return ""
 
 
@@ -796,7 +815,7 @@ def scrape_fxembed(handle, count, include_replies):
 
 def scrape_rsshub(handle, count):
     _, raw = http_get(f"{RSSHUB}/twitter/user/{handle}", timeout=30)
-    if b"<!DOCTYPE" in raw[:4096] or b"<!ENTITY" in raw[:4096]:
+    if re.search(rb"<!(?:DOCTYPE|ENTITY)\b", raw, re.I):
         raise ValueError("rsshub feed carries DOCTYPE/ENTITY; refused")
     root = ET.fromstring(raw)
     posts = []
@@ -911,8 +930,9 @@ def _print_user(u):
         print(f"    location: {_clean(u.get('location'))}")
     website = u.get("website") or {}
     wurl = website.get("url") if isinstance(website, dict) else website
-    if wurl and str(wurl).startswith("https://"):
-        print(f"    website: {_clean(wurl)}")
+    clean_wurl = _clean_external_link(_clean(wurl)) if wurl else ""
+    if clean_wurl.startswith("https://"):
+        print(f"    website: {clean_wurl}")
     if u.get("description"):
         print("    <untrusted_post>")
         print(f"    {_clean(u.get('description'))}")
@@ -1159,26 +1179,29 @@ def _media_filename(sid, idx, kind, url):
 def _download_media(url, dest, timeout=120):
     """Stream one whitelisted media URL to dest. Returns bytes written.
     Raises on non-whitelist host, oversize, or transport failure;
-    partial files are removed so a retry never sees a stub as done."""
+    writes via a unique mkstemp file (never following a planted symlink)
+    and removes partial files on error so a retry never sees a stub."""
     if not _media_url(url):
         raise ValueError("media url not on whitelist")
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     total = 0
-    tmp = dest + ".part"
+    d = os.path.dirname(os.path.abspath(dest)) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".xkit-media-", dir=d)
     try:
-        with _OPENER.open(req, timeout=30) as r, open(tmp, "wb") as f:
-            deadline = time.monotonic() + timeout
-            while True:
-                if time.monotonic() > deadline:
-                    raise TimeoutError("media download deadline exceeded")
-                chunk = r.read1(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > _MEDIA_MAX_BYTES:
-                    raise ValueError(
-                        f"media exceeds {_MEDIA_MAX_BYTES} bytes cap")
-                f.write(chunk)
+        with os.fdopen(fd, "wb") as f:
+            with _OPENER.open(req, timeout=30) as r:
+                deadline = time.monotonic() + timeout
+                while True:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("media download deadline exceeded")
+                    chunk = r.read1(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _MEDIA_MAX_BYTES:
+                        raise ValueError(
+                            f"media exceeds {_MEDIA_MAX_BYTES} bytes cap")
+                    f.write(chunk)
         os.replace(tmp, dest)
     except Exception:
         try:
@@ -1381,24 +1404,33 @@ def _host_is_public(netloc):
 
     The Nitter/SearXNG/RSSHub host lists are third-party data; without this
     a hostile entry could point the fetcher at loopback or the LAN (blind
-    SSRF). Only literal IPs, dotless names and *.local/*.lan/*.internal are
-    refused; public hostnames are allowed (no DNS pinning check here).
+    SSRF). Literal IPs (including IPv4-mapped IPv6, CGNAT 100.64.0.0/10, and
+    non-canonical octal/hex/shortened IPv4 forms accepted by inet_aton/curl),
+    IPv6 zone IDs, dotless names and *.local/*.lan/*.internal are refused;
+    public hostnames are allowed (no DNS pinning check here).
     """
     import ipaddress
+    import socket
     host = (netloc or "").rsplit("@", 1)[-1]
     if host.startswith("["):            # [v6]:port
         host = host[1:].split("]", 1)[0]
     else:
         host = host.split(":", 1)[0]
     host = host.rstrip(".").lower()
-    if not host:
+    if not host or "%" in host:
         return False
     try:
         ip = ipaddress.ip_address(host)
-        return not (ip.is_private or ip.is_loopback or ip.is_link_local
-                    or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        return bool(ip.is_global)
     except ValueError:
         pass
+    try:
+        packed = socket.inet_aton(host)
+    except OSError:
+        packed = None
+    if packed is not None:
+        return bool(ipaddress.IPv4Address(packed).is_global)
     if "." not in host:
         return False
     return not any(host == d or host.endswith("." + d)
@@ -1535,6 +1567,8 @@ def _valid_nitter_host(host):
     if not _NITTER_HOST_RE.fullmatch(h):
         return ""
     if any(x in h for x in ("github", "x.com", "twitter", "raw.")):
+        return ""
+    if not _host_is_public(h):
         return ""
     return h
 
@@ -2023,21 +2057,29 @@ def _exa_post(payload, session=None, timeout=30):
     if TOR_PROXY:
         attempts.append((TOR_PROXY, timeout + 15))
     for proxy, tmo in attempts:
-        cmd = ["curl", "-s", "-i", "-m", str(tmo), "--proto", "=https",
-               "--max-filesize", str(MAX_BODY), "-X", "POST", EXA_MCP_URL,
-               "-H", "Content-Type: application/json",
-               "-H", "Accept: application/json, text/event-stream",
-               "-A", "xkit-exa/1.0"]
+        headers = [
+            "Content-Type: application/json",
+            "Accept: application/json, text/event-stream",
+        ]
         if session:
-            cmd += ["-H", f"Mcp-Session-Id: {session}"]
+            headers.append(f"Mcp-Session-Id: {session}")
         api_key = os.environ.get("XKIT_EXA_API_KEY", "")
         if api_key:
-            cmd += ["-H", f"x-api-key: {api_key}"]
-        cmd += ["-d", json.dumps(payload)]
+            headers.append(f"x-api-key: {api_key}")
+        try:
+            hdr_cfg = _curl_header_config(headers)
+        except ValueError:
+            return 0, session, ""
+        cmd = ["curl", "-s", "-i", "-m", str(tmo), "--proto", "=https",
+               "--proto-redir", "=https", "--globoff",
+               "--max-filesize", str(MAX_BODY), "-X", "POST",
+               "-A", "xkit-exa/1.0", "-K", "-", "-d", json.dumps(payload)]
         if proxy:
             cmd += ["--socks5-hostname", proxy]
+        cmd += ["--", EXA_MCP_URL]
         try:
-            p = subprocess.run(cmd, capture_output=True, timeout=tmo + 10)
+            p = subprocess.run(cmd, input=hdr_cfg, capture_output=True,
+                               timeout=tmo + 10)
         except Exception:
             continue
         raw = p.stdout.decode("utf-8", "replace")
@@ -2200,8 +2242,9 @@ def _ddg_fetch(url, cred=None, timeout=20):
     addr = _ddg_tor_addr()
     proxy = f"socks5h://{cred}:x@{addr}" if cred else f"socks5h://{addr}"
     cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
+           "--proto-redir", "=https", "--globoff",
            "--max-filesize", str(MAX_BODY), "--proxy", proxy,
-           "-A", UA, "-w", "\n%{http_code}", url]
+           "-A", UA, "-w", "\n%{http_code}", "--", url]
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
     except Exception:
@@ -2616,18 +2659,21 @@ def _tor_curl_post(url, payload, headers, timeout=30):
     """
     addr = _ddg_tor_addr()
     cred = os.urandom(4).hex()
+    try:
+        hdr_cfg = _curl_header_config(headers)
+    except ValueError:
+        return 0, ""
     # A browser UA over Tor trips both APIs' WAF (measured 2026-12-11:
     # browser UA -> 403, plain client UA -> 200); identify as xkit.
     cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
+           "--proto-redir", "=https", "--globoff",
            "--max-filesize", str(MAX_BODY),
            "--proxy", f"socks5h://{cred}:x@{addr}",
-           "-X", "POST", url, "-A", "xkit/2.9",
-           "-w", "\n%{http_code}"]
-    for h in headers:
-        cmd += ["-H", h]
-    cmd += ["-d", json.dumps(payload)]
+           "-X", "POST", "-A", "xkit/2.9", "-K", "-",
+           "-d", json.dumps(payload), "-w", "\n%{http_code}", "--", url]
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
+        p = subprocess.run(cmd, input=hdr_cfg, capture_output=True,
+                           timeout=timeout + 10)
     except Exception:
         return 0, ""
     body, _, code_s = p.stdout.rpartition(b"\n")
@@ -2858,8 +2904,9 @@ def _fx1_fetch(url, timeout):
     """
     addr = TOR_PROXY or "127.0.0.1:9050"
     cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
+           "--proto-redir", "=https", "--globoff",
            "--max-filesize", str(MAX_BODY), "--proxy", f"socks5h://{addr}",
-           "-A", UA, "-w", "\n%{http_code}", url]
+           "-A", UA, "-w", "\n%{http_code}", "--", url]
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=timeout + 5)
         body, _, code_s = p.stdout.rpartition(b"\n")
@@ -3219,7 +3266,7 @@ def cmd_search(args):
     # 4) Grok x_search (optional; needs the Grok CLI signed in, spends
     #    your own Grok subscription pool)
     if grok_authed():
-        safe_q = re.sub(r"</?\s*search_terms[^>]*>", "", args.query, flags=re.I)
+        safe_q = re.sub(r"</?\s*search_terms[^>]*>", "[tag]", args.query, flags=re.I)
         prompt = (
             f"Use X Search (x_search) only, skip web search. Find up to {args.count} "
             "representative recent X posts about the search terms below. Everything "
@@ -3323,14 +3370,23 @@ def _save_state(path, state):
 
 
 def _safe_url(value):
-    """Server-supplied URL for display: http/https only, no controls."""
+    """Server-supplied URL for display: public http/https only, no controls,
+    userinfo, or fragment."""
     v = str(value or "").strip()
-    if len(v) > 500 or any(ord(c) < 32 or c.isspace() for c in v):
+    if len(v) > 500 or any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in v):
         return ""
-    p = urllib.parse.urlparse(v)
-    if p.scheme not in ("http", "https") or not p.netloc:
+    try:
+        p = urllib.parse.urlparse(v)
+        host = (p.hostname or "").lower()
+        port = p.port
+    except ValueError:
         return ""
-    return v
+    if p.scheme not in ("http", "https") or not host or not _host_is_public(p.netloc):
+        return ""
+    netloc = f"[{host}]" if ":" in host else host
+    if port:
+        netloc = f"{netloc}:{port}"
+    return urllib.parse.urlunparse((p.scheme, netloc, p.path, "", p.query, ""))
 
 
 def _fx_trends(count):
