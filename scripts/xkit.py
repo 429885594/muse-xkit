@@ -97,11 +97,17 @@ Environment variables (all optional):
   XKIT_NITTER_REFRESH 0 disables Nitter pool auto-refresh (built-in
                       pool only)
   XKIT_DDG            0 disables the DuckDuckGo html search leg
-  XKIT_DDG_TOR        Tor SOCKS address for the DDG leg
-                      (default: XKIT_TOR_PROXY or 127.0.0.1:9050)
+  XKIT_DDG_TOR        Tor SOCKS address for the DDG/Tavily/You legs
+                      (default: XKIT_TOR_PROXY or 127.0.0.1:9050;
+                      when no Tor answers there, those legs fall
+                      back to a direct connection and say so)
   XKIT_STARTPAGE      0 disables the Startpage direct search leg
   XKIT_STARTPAGE_TOR  Tor SOCKS address for the Startpage leg
-                      (default: XKIT_TOR_PROXY or 127.0.0.1:9050)
+                      (default: XKIT_TOR_PROXY or 127.0.0.1:9050;
+                      direct fallback as above)
+  XKIT_SEARCH_DIRECT  0 forbids the direct fallback: with no Tor
+                      reachable the DDG/Startpage/Tavily/You legs
+                      skip instead of connecting directly
   XKIT_EXA            0 disables the Exa search leg
   XKIT_EXA_API_KEY    Exa API key (lifts the anonymous rate limit)
   XKIT_TAVILY         0 disables the Tavily keyless search leg
@@ -331,6 +337,75 @@ def _tor_autoprobe():
             found = ""
     _TOR_AUTOPROBE_CACHE = found
     return found
+
+
+# Search legs (DDG/Startpage/Tavily/You) used to hard-route through Tor
+# at 127.0.0.1:9050 whether or not Tor existed: on a machine without
+# Tor (and without a local SearXNG) every leg failed transport and
+# search returned 0 with no hint why (measured 2026-12-14, clean-env
+# simulation: 0 posts, exit 3, 70s). Now the Tor address is probed
+# once per process; when nothing answers, the legs connect directly
+# (one attempt only: a bot challenge or rate limit has no fresh
+# circuit to rotate to) and stderr says what is missing.
+# XKIT_SEARCH_DIRECT=0 restores fail-closed behaviour.
+_TOR_ROUTE_CACHE = {}
+_TOR_ROUTE_NOTED = set()
+import threading as _threading
+_TOR_ROUTE_LOCK = _threading.Lock()
+
+
+def _search_direct_allowed():
+    return os.environ.get("XKIT_SEARCH_DIRECT", "1") != "0"
+
+
+def _tor_route(addr):
+    """Return `addr` when a SOCKS proxy answers there, else "".
+
+    "" means: use a direct connection (or skip, when
+    XKIT_SEARCH_DIRECT=0). Probed once per address per process with a
+    0.5s connect; the missing-Tor note prints once per address.
+    Unparseable addresses are returned as-is (configured intent wins
+    over a probe we cannot run)."""
+    if not addr:
+        return ""
+    with _TOR_ROUTE_LOCK:
+        if addr in _TOR_ROUTE_CACHE:
+            return _TOR_ROUTE_CACHE[addr]
+    hostport = addr.split("://", 1)[-1].split("/", 1)[0]
+    hostport = hostport.rsplit("@", 1)[-1]
+    host, sep, port_s = hostport.rpartition(":")
+    route = addr
+    if sep and port_s.isdigit() and host:
+        import socket
+        try:
+            with socket.create_connection((host, int(port_s)), timeout=0.5):
+                route = addr
+        except OSError:
+            route = ""
+    with _TOR_ROUTE_LOCK:
+        _TOR_ROUTE_CACHE[addr] = route
+        noted = addr in _TOR_ROUTE_NOTED
+        if not route:
+            _TOR_ROUTE_NOTED.add(addr)
+    if not route and not noted:
+        if _search_direct_allowed():
+            print(f"[xkit] tor: no SOCKS proxy at {addr} (Tor not "
+                  "installed or not running); ddg/startpage/tavily/you "
+                  "legs fall back to a direct connection (start Tor or "
+                  "set XKIT_TOR_PROXY for circuit rotation, "
+                  "XKIT_SEARCH_DIRECT=0 to forbid direct)",
+                  file=sys.stderr)
+        else:
+            print(f"[xkit] tor: no SOCKS proxy at {addr} (Tor not "
+                  "installed or not running) and XKIT_SEARCH_DIRECT=0; "
+                  "ddg/startpage/tavily/you legs skipped",
+                  file=sys.stderr)
+    return route
+
+
+def _leg_label(name, addr):
+    """Channel-line label, marking direct-fallback legs."""
+    return name if _tor_route(addr) else f"{name}(direct)"
 
 
 def _curl_header_config(headers):
@@ -2285,6 +2360,7 @@ def search_nitter(query, count, budget=75):
 
 
 _SEARXNG_RESOLVED = None
+_SEARXNG_MISSING_NOTED = False
 
 
 def _searxng_base():
@@ -2403,6 +2479,12 @@ def search_searxng(query, count):
     """
     base = _searxng_base()
     if not base:
+        global _SEARXNG_MISSING_NOTED
+        if not _SEARXNG_MISSING_NOTED:
+            _SEARXNG_MISSING_NOTED = True
+            print("[xkit] searxng: no local instance found (set "
+                  "XKIT_SEARXNG_URL to enable this leg); "
+                  "other search legs continue", file=sys.stderr)
         return []
     lang = _SEARXNG_LANG[detect_lang(query)]
     zh = lang == "zh-CN"
@@ -2656,13 +2738,19 @@ def _ddg_tor_addr():
 
 
 def _ddg_fetch(url, cred=None, timeout=20):
-    """One DDG html fetch via Tor. Returns (http_code, body_str)."""
-    addr = _ddg_tor_addr()
-    proxy = f"socks5h://{cred}:x@{addr}" if cred else f"socks5h://{addr}"
+    """One DDG html fetch via Tor, or direct when no Tor answers.
+
+    Returns (http_code, body_str)."""
+    addr = _tor_route(_ddg_tor_addr())
+    if not addr and not _search_direct_allowed():
+        return 0, ""
     cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
            "--proto-redir", "=https", "--globoff",
-           "--max-filesize", str(MAX_BODY), "--proxy", proxy,
-           "-A", UA, "-w", "\n%{http_code}", "--", url]
+           "--max-filesize", str(MAX_BODY)]
+    if addr:
+        proxy = f"socks5h://{cred}:x@{addr}" if cred else f"socks5h://{addr}"
+        cmd += ["--proxy", proxy]
+    cmd += ["-A", UA, "-w", "\n%{http_code}", "--", url]
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
     except Exception:
@@ -2719,6 +2807,8 @@ def _ddg_fetch_posts(url, count, attempts=4):
 
     Returns (posts, status): ok / empty / 202 / fail.
     """
+    if not _tor_route(_ddg_tor_addr()):
+        attempts = 1  # direct: no fresh circuit to rotate to
     challenged = False
     for attempt in range(attempts):
         cred = None if attempt == 0 else os.urandom(4).hex()
@@ -2733,8 +2823,13 @@ def _ddg_fetch_posts(url, count, attempts=4):
             return [], "empty"  # answered, but no result anchors
         print(f"[xkit] ddg: attempt {attempt + 1} http={code}", file=sys.stderr)
     if challenged:
-        print(f"[xkit] ddg: bot challenge persisted after {attempts} circuits, leg skipped",
-              file=sys.stderr)
+        if attempts > 1:
+            print(f"[xkit] ddg: bot challenge persisted after {attempts} circuits, leg skipped",
+                  file=sys.stderr)
+        else:
+            print("[xkit] ddg: bot challenge on direct connection "
+                  "(no Tor circuit to rotate), leg skipped",
+                  file=sys.stderr)
         return [], "202"
     print("[xkit] ddg: fetch failed, leg skipped", file=sys.stderr)
     return [], "fail"
@@ -2832,12 +2927,16 @@ def _sp_fetch(url, jar, cred, timeout=15, post_fields=None):
     upstream, and reported upstream instead of forked forever.
     Returns (http_code, body_str).
     """
+    addr = _tor_route(_sp_tor_addr())
+    if not addr and not _search_direct_allowed():
+        return 0, ""
     cmd = ["curl", "-s", "-L", "--max-redirs", "3", "-m", str(timeout),
            "--proto", "=https", "--proto-redir", "=https", "--globoff",
-           "--max-filesize", str(MAX_BODY),
-           "--proxy", f"socks5h://{cred}:***@{_sp_tor_addr()}",
-           "-A", UA, "-b", jar, "-c", jar,
-           "-w", "\n%{http_code} %{url_effective}"]
+           "--max-filesize", str(MAX_BODY)]
+    if addr:
+        cmd += ["--proxy", f"socks5h://{cred}:***@{addr}"]
+    cmd += ["-A", UA, "-b", jar, "-c", jar,
+            "-w", "\n%{http_code} %{url_effective}"]
     if post_fields is not None:
         for k, v in post_fields:
             cmd += ["--data-urlencode", f"{k}={v}"]
@@ -2970,7 +3069,8 @@ def search_startpage(query, count):
         # lands on a challenge-serving exit. At most 3 attempts; the
         # pass and page-2 requests reuse the winning jar + circuit.
         code, text = 0, ""
-        for attempt in range(3):
+        sp_attempts = 3 if _tor_route(_sp_tor_addr()) else 1
+        for attempt in range(sp_attempts):
             if attempt:
                 cred = os.urandom(4).hex()
                 with open(jar, "w"):
@@ -3070,12 +3170,14 @@ _TAVILY_URL = "https://api.tavily.com/search"
 
 
 def _tor_curl_post(url, payload, headers, timeout=30):
-    """One HTTPS POST via Tor with random circuit credentials.
+    """One HTTPS POST via Tor, or direct when no Tor answers.
 
-    Returns (http_code, body_str). Each call uses fresh SOCKS
+    Returns (http_code, body_str). Each Tor call uses fresh SOCKS
     isolation credentials, so retries land on a new Tor circuit.
     """
-    addr = _ddg_tor_addr()
+    addr = _tor_route(_ddg_tor_addr())
+    if not addr and not _search_direct_allowed():
+        return 0, ""
     cred = os.urandom(4).hex()
     try:
         hdr_cfg = _curl_header_config(headers)
@@ -3085,10 +3187,11 @@ def _tor_curl_post(url, payload, headers, timeout=30):
     # browser UA -> 403, plain client UA -> 200); identify as xkit.
     cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
            "--proto-redir", "=https", "--globoff",
-           "--max-filesize", str(MAX_BODY),
-           "--proxy", f"socks5h://{cred}:x@{addr}",
-           "-X", "POST", "-A", "xkit/2.9", "-K", "-",
-           "-d", json.dumps(payload), "-w", "\n%{http_code}", "--", url]
+           "--max-filesize", str(MAX_BODY)]
+    if addr:
+        cmd += ["--proxy", f"socks5h://{cred}:x@{addr}"]
+    cmd += ["-X", "POST", "-A", "xkit/2.9", "-K", "-",
+            "-d", json.dumps(payload), "-w", "\n%{http_code}", "--", url]
     try:
         p = subprocess.run(cmd, input=hdr_cfg, capture_output=True,
                            timeout=timeout + 10)
@@ -3156,7 +3259,8 @@ def search_tavily(query, count):
                    "search_depth": "basic",
                    "include_domains": ["x.com"]}
         challenged = empty_body = limited = False
-        for attempt in range(3):
+        # Direct fallback: one attempt, no circuit to rotate to.
+        for attempt in range(3 if _tor_route(_ddg_tor_addr()) else 1):
             code, body = _tor_curl_post(_TAVILY_URL, payload, headers)
             if code == 200:
                 if not body.strip():
@@ -3211,16 +3315,18 @@ def search_tavily(query, count):
         return [], "nostatus"
     if outcome == "ok":
         return [], "empty"
+    via = ("3 circuits" if _tor_route(_ddg_tor_addr())
+           else "direct connection, no Tor circuit to rotate")
     if outcome == "empty-body":
-        print("[xkit] tavily: 200 with empty body on 3 circuits "
+        print(f"[xkit] tavily: 200 with empty body on {via} "
               "(keyless channel throttled), leg skipped", file=sys.stderr)
         return [], "empty-body"
     if outcome == "403":
-        print("[xkit] tavily: 403 persisted after 3 circuits, leg skipped",
+        print(f"[xkit] tavily: 403 persisted on {via}, leg skipped",
               file=sys.stderr)
         return [], "403"
     if outcome == "429":
-        print("[xkit] tavily: 429 keyless rate limit on 3 circuits, "
+        print(f"[xkit] tavily: 429 keyless rate limit on {via}, "
               "leg skipped (set XKIT_TAVILY_API_KEY to lift)", file=sys.stderr)
         return [], "429"
     print("[xkit] tavily: fetch failed, leg skipped", file=sys.stderr)
@@ -3256,7 +3362,7 @@ def search_you(query, count):
     headers = ["Content-Type: application/json",
                "Accept: application/json, text/event-stream"]
     limited = False
-    for attempt in range(3):
+    for attempt in range(3 if _tor_route(_ddg_tor_addr()) else 1):
         code, body = _tor_curl_post(_YOU_MCP_URL, payload, headers)
         if code != 200:
             print(f"[xkit] you: attempt {attempt + 1} http={code}", file=sys.stderr)
@@ -3291,7 +3397,9 @@ def search_you(query, count):
                 break
         return posts, ("ok" if posts else "empty")
     if limited:
-        print("[xkit] you: rate limited after 3 circuits, leg skipped",
+        via = ("3 circuits" if _tor_route(_ddg_tor_addr())
+               else "direct connection, no Tor circuit to rotate")
+        print(f"[xkit] you: rate limited on {via}, leg skipped",
               file=sys.stderr)
         return [], "429"
     print("[xkit] you: fetch failed, leg skipped", file=sys.stderr)
@@ -3320,19 +3428,21 @@ def _fx1_fetch(url, timeout):
     socks5h route answers in ~1.2s; earlier the same day the direct
     path worked. Try both, Tor first.
     """
-    addr = TOR_PROXY or "127.0.0.1:9050"
-    cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
-           "--proto-redir", "=https", "--globoff",
-           "--max-filesize", str(MAX_BODY), "--proxy", f"socks5h://{addr}",
-           "-A", UA, "-w", "\n%{http_code}", "--", url]
-    try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout + 5)
-        body, _, code_s = p.stdout.rpartition(b"\n")
-        code = int(code_s) if code_s.strip().isdigit() else 0
-        if code == 200 and body:
-            return body.decode("utf-8", "replace")
-    except Exception:
-        pass
+    addr = _tor_route(TOR_PROXY or "127.0.0.1:9050")
+    if addr:
+        cmd = ["curl", "-s", "-m", str(timeout), "--proto", "=https",
+               "--proto-redir", "=https", "--globoff",
+               "--max-filesize", str(MAX_BODY),
+               "--proxy", f"socks5h://{addr}",
+               "-A", UA, "-w", "\n%{http_code}", "--", url]
+        try:
+            p = subprocess.run(cmd, capture_output=True, timeout=timeout + 5)
+            body, _, code_s = p.stdout.rpartition(b"\n")
+            code = int(code_s) if code_s.strip().isdigit() else 0
+            if code == 200 and body:
+                return body.decode("utf-8", "replace")
+        except Exception:
+            pass
     code, text = _curl_get(url, timeout=timeout)
     return text if code == 200 else ""
 
@@ -3613,32 +3723,33 @@ def cmd_search(args):
         leg_notes.append(f"searxng(lang={lang})={len(sx['posts'])}")
     if dd.get("posts"):
         buckets.append(dd["posts"])
-        leg_notes.append(f"ddg={len(dd['posts'])}")
+        leg_notes.append(f"{_leg_label('ddg', _ddg_tor_addr())}={len(dd['posts'])}")
     elif dd.get("status") in ("202", "fail", "empty"):
-        leg_notes.append(f"ddg({dd['status']})")
+        leg_notes.append(f"{_leg_label('ddg', _ddg_tor_addr())}({dd['status']})")
     elif not dd_done.is_set():
-        leg_notes.append("ddg(timeout)")
+        leg_notes.append(f"{_leg_label('ddg', _ddg_tor_addr())}(timeout)")
     if sp.get("posts"):
         buckets.append(sp["posts"])
-        leg_notes.append(f"startpage={len(sp['posts'])}")
+        leg_notes.append(f"{_leg_label('startpage', _sp_tor_addr())}={len(sp['posts'])}")
     elif sp.get("status") in ("pow-fail", "fail", "empty"):
-        leg_notes.append(f"startpage({sp['status']})")
+        leg_notes.append(f"{_leg_label('startpage', _sp_tor_addr())}({sp['status']})")
     elif not sp_done.is_set():
-        leg_notes.append("startpage(timeout)")
+        leg_notes.append(f"{_leg_label('startpage', _sp_tor_addr())}(timeout)")
     if tv.get("posts"):
         buckets.append(tv["posts"])
-        leg_notes.append(f"tavily={len(tv['posts'])}")
-    elif tv.get("status") in ("403", "fail", "empty"):
-        leg_notes.append(f"tavily({tv['status']})")
+        leg_notes.append(f"{_leg_label('tavily', _ddg_tor_addr())}={len(tv['posts'])}")
+    elif tv.get("status") in ("403", "429", "empty-body", "nostatus",
+                              "fail", "empty"):
+        leg_notes.append(f"{_leg_label('tavily', _ddg_tor_addr())}({tv['status']})")
     elif not tv_done.is_set():
-        leg_notes.append("tavily(timeout)")
+        leg_notes.append(f"{_leg_label('tavily', _ddg_tor_addr())}(timeout)")
     if yu.get("posts"):
         buckets.append(yu["posts"])
-        leg_notes.append(f"you={len(yu['posts'])}")
+        leg_notes.append(f"{_leg_label('you', _ddg_tor_addr())}={len(yu['posts'])}")
     elif yu.get("status") in ("429", "fail", "empty"):
-        leg_notes.append(f"you({yu['status']})")
+        leg_notes.append(f"{_leg_label('you', _ddg_tor_addr())}({yu['status']})")
     elif not yu_done.is_set():
-        leg_notes.append("you(timeout)")
+        leg_notes.append(f"{_leg_label('you', _ddg_tor_addr())}(timeout)")
     if ex.get("posts"):
         buckets.append(ex["posts"])
         leg_notes.append(f"exa={len(ex['posts'])}")
