@@ -18,7 +18,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 XKIT = os.path.join(ROOT, "scripts", "xkit.py")
-VERSION = "2.9.0"
+VERSION = "2.9.1"
 MAX_OUTPUT = 100_000  # chars returned to the client per tool call
 MAX_MESSAGE = 1_000_000  # max Content-Length frame accepted on stdin (bytes)
 
