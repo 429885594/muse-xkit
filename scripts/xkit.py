@@ -24,11 +24,16 @@ Four capabilities, each with a fixed primary channel + fallback chain:
             -> optional Grok CLI x_search -> optional Weir x-search
             -> [fallback: web search with site:x.com]
 
-  trends    X trending topics: FxEmbed /2/trends (global)
-            -> trends24.in country page (--region <slug>, with volumes)
+  trends    X trending topics: trends24.in (global + country pages
+            via --region <slug>, with volumes)
+            -> tweets24.com worldwide board (freshness-gated,
+            K-level approx volumes; its country pages lag days,
+            so worldwide only)
             -> getdaytrends.com fallback (global + country pages,
             volumes are rounded K-level approximations);
-            each run snapshots to a state file and prints rank deltas
+            each run snapshots to a state file and prints rank deltas.
+            (FxEmbed /2/trends returned empty boards for 3+ days,
+            dropped 2026-12-14.)
   hot       Chinese-platform hot lists via the public newsnow API
             (weibo/zhihu/bilibili-hot-search/douyin/toutiao/baidu)
   watch     keyword velocity: measure post volume + engagement per
@@ -3733,20 +3738,6 @@ def _safe_url(value):
     return v
 
 
-def _fx_trends(count):
-    d = http_json(f"{FX2}/trends?{urllib.parse.urlencode({'count': count})}")
-    out = []
-    for it in (d.get("trends") or [])[:count]:
-        if not isinstance(it, dict):
-            continue
-        name = _clean(it.get("name") or "")[:120]
-        if not name:
-            continue
-        out.append({"name": name, "context": _clean(it.get("context") or "")[:80],
-                    "volume": None})
-    return out
-
-
 def _trends24(region, count):
     if os.environ.get("XKIT_TRENDS24_DISABLE") == "1":
         raise RuntimeError("trends24 disabled by XKIT_TRENDS24_DISABLE (test hook)")
@@ -3816,13 +3807,53 @@ def _getdaytrends(region, count):
     return out
 
 
+def _parse_tweets24(html_text, count, now=None):
+    """Parse tweets24.com worldwide board; reject stale snapshots.
+
+    Measured 2026-12-14: worldwide page refreshes ~30min (50 cards,
+    K-level approx volumes), but country pages lagged 6 days, so this
+    leg is worldwide-only and freshness-gated at 3h: an old board
+    must never pass as current.
+    """
+    m = re.search(r'<time datetime="([^"]+)"', html_text)
+    if m:
+        try:
+            ts = datetime.fromisoformat(m.group(1)).timestamp()
+        except ValueError:
+            ts = None
+        if ts is not None and (now or time.time()) - ts > 3 * 3600:
+            raise RuntimeError(
+                f"tweets24 snapshot stale ({m.group(1)}); refusing old board")
+    out, seen = [], set()
+    for card in re.findall(r'class="trend-card">(.*?)</a>', html_text, re.S):
+        sm = re.search(r"<strong>([^<]+)</strong>", card)
+        if not sm:
+            continue
+        name = _clean(_html.unescape(sm.group(1)))[:120]
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        vm = re.search(r"([\d.]+[KMB]?)\s*tweets", card, re.I)
+        out.append({"name": name, "context": "",
+                    "volume": (_num(vm.group(1)) or None) if vm else None,
+                    "approx": True})
+        if len(out) >= count:
+            break
+    return out
+
+
+def _tweets24(count):
+    _, raw = http_get("https://tweets24.com/", timeout=30)
+    return _parse_tweets24(raw.decode("utf-8", "replace"), count)
+
+
 def cmd_trends(args):
     count = max(1, min(args.count, 50))
     region = (args.region or "").strip().lower()
     if region and not re.fullmatch(r"[a-z0-9-]{2,40}", region):
         print("[xkit] bad region slug (lowercase letters, digits, hyphens)")
         sys.exit(2)
-    source = f"trends24:{region or 'worldwide'}" if region else "fxembed"
+    source = f"trends24:{region or 'worldwide'}"
     trends = []
     leg_status = []  # one entry per leg tried: "name: ok N" / "empty" / error
 
@@ -3858,20 +3889,18 @@ def cmd_trends(args):
                   file=sys.stderr)
             sys.exit(2)
     else:
-        trends = try_leg("fxembed", lambda: _fx_trends(count))
-        if not trends:
-            # FxEmbed /2/trends has returned well-formed but empty
-            # replies (200 + trends=[]; measured 2026-12-12); one
-            # retry covers the transient case, then fall through.
-            trends = try_leg("fxembed(retry)", lambda: _fx_trends(count))
-            if trends:
-                source = "fxembed"
+        # FxEmbed /2/trends returned 200 + empty boards for 3+ days
+        # (2026-12-12..14); dropped as a leg instead of paying two
+        # empty round-trips per run. trends24 leads (exact volumes),
+        # tweets24 is the freshness-gated worldwide backup,
+        # getdaytrends last. Prefer whichever board is longer.
+        trends = try_leg("trends24:worldwide", lambda: _trends24("", count))
+        if trends:
+            source = "trends24:worldwide"
         if len(trends) < count:
-            # FxEmbed sometimes returns a short list; trends24 carries
-            # a fuller board, so prefer whichever is longer.
-            prefer_longer(try_leg("trends24:worldwide",
-                                  lambda: _trends24("", count)),
-                          "trends24:worldwide")
+            prefer_longer(try_leg("tweets24:worldwide",
+                                  lambda: _tweets24(count)),
+                          "tweets24:worldwide")
         if len(trends) < count:
             prefer_longer(try_leg("getdaytrends:worldwide",
                                   lambda: _getdaytrends("", count)),
@@ -4179,12 +4208,10 @@ def cmd_status(args):
                   f"{len(cands)} candidates, mode={meta.get('mode', '?')}")
         return bool(usable), detail
     probe("nitter-pool", pool_probe)
-    def fx_trends_probe():
-        items = _fx_trends(5)
-        return bool(items), (f"{len(items)} worldwide trends" if items else
-                             "200 but 0 trends (upstream empty; "
-                             "trends24/getdaytrends legs carry the board)")
-    probe("fxembed-trends", fx_trends_probe)
+    def tw24_probe():
+        items = _tweets24(5)
+        return bool(items), f"{len(items)} worldwide trends (freshness-gated)"
+    probe("tweets24", tw24_probe)
     def t24_probe():
         items = _trends24("", 5)
         return bool(items), f"{len(items)} worldwide trends"

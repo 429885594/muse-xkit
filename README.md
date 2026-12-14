@@ -41,7 +41,7 @@ python3 scripts/xkit.py search-users "<关键词>" [--count 10]     # 搜账号
 | comments 读评论 | FxEmbed /2/conversation（cursor 分页）→ 浏览器兜底 |
 | scrape 扒时间线 | FxEmbed statuses（with_replies=1，分页；响应截断时 salvage 已收到的完整条目+缩小页补拉恢复翻页且不信任 salvage 页的 cursor，瞬时 404/空页退避重试）+ profile media 时间线合并补回模块排序漏掉的本人媒体帖、按时间倒序输出（note 标注覆盖可能有洞，`XKIT_SCRAPE_MEDIA_MERGE=0` 关合并）→ 可选 RSSHub → 报错说清 |
 | search 搜索 | 七腿并行合并（v2.4，中文专项见下）：Nitter 公开实例（真 X 搜索）∥ 本地 SearXNG site:x.com ∥ DuckDuckGo html 直连 site:x.com（经 Tor）∥ Startpage 直连 site:x.com（经 Tor，Anubis PoW 本地解）∥ Tavily 免 Key 搜索 API（keyless 头）∥ You.com 免 Key MCP 搜索（/mcp/free）∥ Exa 托管 MCP 语义索引腿；按优先级桶 [Nitter 全词命中] > [SearXNG] > [DDG] > [Startpage] > [Tavily] > [You] > [Exa] > [Nitter 部分命中] 合并去重，上限 3*count+10 → FxEmbed search → 可选 Grok x_search → 可选 Weir → 网页搜索兜底。Nitter 腿带池子自刷新+健康探针+缓存+查询分解+分页；SearXNG 腿自动发现本地实例（可自启）、查询语言自动检测（中/英/日/韩/西实测全通）；DDG、Startpage、Tavily、You、Exa 五腿零配置可用（见下） |
-| trends 趋势榜 | FxEmbed /2/trends（全球榜；上游偶回 200 空列表，自动落下一腿）→ trends24.in 国家页（`--region <slug>`，带发帖量）→ getdaytrends.com 备腿（trends24 失败/为空/条数不足时落，量为 K 级约数）；任一腿有数据就出数据，全空时逐腿报状态；区域腿全空时以全球榜兜底并标注；每次运行快照存入状态文件，输出 ▲/▼/NEW 与掉榜名单 |
+| trends 趋势榜 | trends24.in（全球 + `--region <slug>` 国家页，带发帖量）→ tweets24.com 全球榜备腿（新鲜度门 3 小时，量为 K 级约数；其国家页滞后数天不用）→ getdaytrends.com 备腿（trends24 失败/为空/条数不足时落，量为 K 级约数）；任一腿有数据就出数据，全空时逐腿报状态；区域腿全空时以全球榜兜底并标注；每次运行快照存入状态文件，输出 ▲/▼/NEW 与掉榜名单 |
 | hot 热榜 | newsnow 公开接口（微博/知乎/B站热搜/抖音/头条/百度） |
 | user / followers / following | FxEmbed /2/profile/<h>（user 回退 v1 /<h>）；followers/following 分页取数，上游无数据时明确报错+回退提示，不假装能用 |
 | batch 批量读帖 | 复用 read 通道链逐条读，顺序+间隔限速（默认 0.5s，上限 100 条），单条失败隔离不中断，末尾汇总 ok/fail |
@@ -162,7 +162,7 @@ Grok 通道自动探测：本机装了 Grok CLI 且已登录时才启用，耗�
 
 ## 通道事实（2026-12-11 实测）
 
-- **FxEmbed** statuses 必须带 `with_replies=1`，不带上游 404；瞬时 404 会成段出现，xkit 退避重试并缩小页（Tor 重试走随机电路）。大账号 statuses 响应会被中途截断（2026-12-12 实测 elonmusk/NASA/jack 均 JSON 中途断裂）：xkit 按 Content-Length 验截断、salvage 已收到的完整条目、缩小页补拉恢复翻页，不再整段失败。FxEmbed /2/trends 现回 200 空列表（2026-12-12 实测，cursor 翻页亦空），trends 由 trends24/getdaytrends 两腿承载，status 的 fxembed-trends 行会明示。FxEmbed search 上游曾 503「API limitations」，时好时坏，排在免费链第三位。
+- **FxEmbed** statuses 必须带 `with_replies=1`，不带上游 404；瞬时 404 会成段出现，xkit 退避重试并缩小页（Tor 重试走随机电路）。大账号 statuses 响应会被中途截断（2026-12-12 实测 elonmusk/NASA/jack 均 JSON 中途断裂）：xkit 按 Content-Length 验截断、salvage 已收到的完整条目、缩小页补拉恢复翻页，不再整段失败。FxEmbed /2/trends 连回 200 空列表 3 天以上（2026-12-12..14 实测），已于 2026-12-14 摘腿，trends 由 trends24/tweets24/getdaytrends 三腿承载。FxEmbed search 上游曾 503「API limitations」，时好时坏，排在免费链第三位。
 - **Nitter** 公开实例免登录真 X 搜索。上游 zedeus/nitter 已于 2026-10-09 归档（X 法务函），社区实例月月翻牌，视为临时通道。X 的访客索引对多词/算子查询大量返回空（单词与中韩查询直通），xkit 因此做查询分解（拆词查、按词覆盖打分、全词命中才算数）+ 健康探针缓存 + cursor 分页；实例表可用 `XKIT_NITTER_HOSTS` 更新。
 - **SearXNG** site:x.com 是搜索引擎索引口径、非实时，适合话题摸底和找帖，再用 `read` 深挖。查询语言自动检测（假名→日、谚文→韩、汉字→中、西语词表→西）是多地区覆盖的开关：2026-12-11 五语实测中/英/日/韩/西全部出真帖（7–9 秒），旧串行链只有中文通。
 - **Exa**（v2.1 并入）：托管 MCP 匿名可用。实测它的索引没有 x.com 本体（`site:x.com` 零命中），但收录 Nitter 镜像站的 `/<handle>/status/<id>` 页——xkit 用 objective 要求只回 status 页、解析后映射回 x.com 链接。2026-12-11 对比实测：`GTA VI` 搜索基线 2 条 → 三腿合并 23 条，其中 Exa 独有 10 条（含 RockstarGames、XBOX 官方帖）；`リメイク` 基线 6 条 → 20 条，Exa 独有 3 条以上；中文查询 Exa 召不回 status 页（镜像索引偏英文），中文靠 Nitter+SearXNG+DDG（v2.2 起 DDG 直连补中文召回，见上）。匿名限流按出口 IP 计，连搜数次后 429，xkit 静默跳过该腿并在 channel 行标注 `exa(429)`。索引口径、非实时。
