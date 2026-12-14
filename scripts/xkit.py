@@ -3670,7 +3670,7 @@ def cmd_search(args):
         _print_search_posts(args.query, merged,
                             "merged[" + " + ".join(leg_notes) + "] (index legs are not realtime)",
                             as_json=args.json)
-        print(f"[xkit] channel=merged-search elapsed={time.time()-t0:.1f}s")
+        print(f"[xkit] channel=merged-search elapsed={time.time()-t0:.1f}s", file=sys.stderr if args.json else sys.stdout)
         return
     print("[xkit] nitter: no instance returned results", file=sys.stderr)
     if _searxng_base():
