@@ -3464,11 +3464,17 @@ def search_keenable(query, count):
             print("[xkit] keenable: unparseable result, leg skipped",
                   file=sys.stderr)
             return [], "fail"
+        if not isinstance(results, list):
+            return [], "fail"
         posts = []
         for r in results:
-            p = _index_url_post(r.get("url", ""), r.get("title", ""),
-                                r.get("description") or r.get("snippet", ""),
-                                r.get("published_at") or "", "keenable")
+            if not isinstance(r, dict):
+                continue
+            def _s(v):
+                return v if isinstance(v, str) else ""
+            p = _index_url_post(_s(r.get("url")), _s(r.get("title")),
+                                _s(r.get("description")) or _s(r.get("snippet")),
+                                _s(r.get("published_at")), "keenable")
             if p:
                 posts.append(p)
             if len(posts) >= count:
