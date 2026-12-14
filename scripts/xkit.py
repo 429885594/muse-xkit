@@ -20,6 +20,8 @@ Four capabilities, each with a fixed primary channel + fallback chain:
             include_domains=x.com) || You.com keyless MCP search
             (free, no key) || Exa hosted MCP semantic index via
             Nitter-mirror status pages (free, anonymous rate limit)
+            || optional Keenable search API (opt-in, off unless
+            XKIT_KEENABLE=1 or XKIT_KEENABLE_API_KEY is set)
             -> FxEmbed /2/search
             -> optional Grok CLI x_search -> optional Weir x-search
             -> [fallback: web search with site:x.com]
@@ -114,6 +116,10 @@ Environment variables (all optional):
   XKIT_TAVILY_API_KEY Tavily API key (optional; keyless mode is the
                       default and needs no key)
   XKIT_YOU            0 disables the You.com keyless search leg
+  XKIT_KEENABLE       1 enables the optional Keenable search leg
+                      (off by default; keyless, rate-limited per IP)
+  XKIT_KEENABLE_API_KEY Keenable API key (optional; also enables the
+                      leg and switches it to the keyed endpoint)
   XKIT_TRENDS24_DISABLE 1 makes the trends24 source raise (test hook
                       for exercising the getdaytrends fallback)
 """
@@ -3406,6 +3412,83 @@ def search_you(query, count):
     return [], "fail"
 
 
+# ---------------- Keenable leg (optional, opt-in) ----------------
+# Keenable's search API has a keyless endpoint (POST
+# https://api.keenable.ai/v1/search/public, rate-limited per egress IP,
+# needs an X-Keenable-Title app header) and a keyed one (/v1/search with
+# X-API-Key). An inline site:x.com filter returns x.com status and
+# article URLs with snippets (measured 2026-12-14, direct: "site:x.com
+# claude code" -> 10/10 x.com URLs, 5 status + 5 article; a Chinese
+# query -> 9/10 status URLs). Off unless XKIT_KEENABLE=1 or
+# XKIT_KEENABLE_API_KEY is set, so default runs never contact it.
+# Routed like the Tavily/You legs (Tor first, direct fallback).
+# Keenable logs queries, results, IP and user agent on its default
+# data policy (https://docs.keenable.ai/data-privacy).
+
+_KEENABLE_PUBLIC_URL = "https://api.keenable.ai/v1/search/public"
+_KEENABLE_KEYED_URL = "https://api.keenable.ai/v1/search"
+
+
+def _keenable_enabled():
+    return (os.environ.get("XKIT_KEENABLE", "0") == "1"
+            or bool(os.environ.get("XKIT_KEENABLE_API_KEY", "")))
+
+
+def search_keenable(query, count):
+    """Optional Keenable search leg. Returns (posts, status).
+
+    status: ok / empty / nostatus / 429 / fail / off. Never raises.
+    """
+    if not _keenable_enabled():
+        return [], "off"
+    api_key = os.environ.get("XKIT_KEENABLE_API_KEY", "")
+    headers = ["Content-Type: application/json", "X-Keenable-Title: muse-xkit"]
+    if api_key:
+        headers.append(f"X-API-Key: {api_key}")
+    url = _KEENABLE_KEYED_URL if api_key else _KEENABLE_PUBLIC_URL
+    payload = {"query": "site:x.com " + query,
+               "max_results": min(max(count * 2, 10), 20)}
+    limited = False
+    for attempt in range(3 if _tor_route(_ddg_tor_addr()) else 1):
+        code, body = _tor_curl_post(url, payload, headers)
+        if code == 429:
+            limited = True
+            continue  # per-IP limit; a fresh Tor circuit may clear it
+        if code != 200:
+            print(f"[xkit] keenable: attempt {attempt + 1} http={code}",
+                  file=sys.stderr)
+            continue
+        try:
+            results = json.loads(body).get("results") or []
+        except Exception:
+            print("[xkit] keenable: unparseable result, leg skipped",
+                  file=sys.stderr)
+            return [], "fail"
+        posts = []
+        for r in results:
+            p = _index_url_post(r.get("url", ""), r.get("title", ""),
+                                r.get("description") or r.get("snippet", ""),
+                                r.get("published_at") or "", "keenable")
+            if p:
+                posts.append(p)
+            if len(posts) >= count:
+                break
+        if posts:
+            return posts, "ok"
+        if results:
+            print(f"[xkit] keenable: {len(results)} results but 0 status/article "
+                  "URLs, leg skipped", file=sys.stderr)
+            return [], "nostatus"
+        return [], "empty"
+    if limited:
+        print("[xkit] keenable: 429 rate limit, leg skipped"
+              + ("" if api_key else " (XKIT_KEENABLE_API_KEY lifts it)"),
+              file=sys.stderr)
+        return [], "429"
+    print("[xkit] keenable: fetch failed, leg skipped", file=sys.stderr)
+    return [], "fail"
+
+
 
 # ---------------- stats enrichment + zh heat ordering (2026-12-11) ----------------
 # Index legs (SearXNG/DDG/Tavily/You/Exa) return posts without
@@ -3612,7 +3695,8 @@ def cmd_search(args):
     # freshness/stats; the index legs (SearXNG, DDG, Startpage,
     # Tavily, You, Exa) add coverage the guest index misses. Results
     # merge by priority bucket [nitter-full] > [searxng] > [ddg] >
-    # [startpage] > [tavily] > [you] > [exa] > [nitter-partial]
+    # [startpage] > [tavily] > [you] > [keenable, opt-in] > [exa]
+    # > [nitter-partial]
     # (Startpage right after DDG: measured 23/24 unique ids on page 1
     # and 8 more on page 2, an index no other leg reaches; Tavily/You
     # above Exa: Tavily has the strongest Chinese recall, You
@@ -3672,6 +3756,21 @@ def cmd_search(args):
         yu["posts"], yu["status"] = search_you(args.query, args.count)
         yu_done.set()
 
+    kn = {}
+    kn_done = threading.Event()
+    kn_on = _keenable_enabled()
+
+    def _kn_leg():
+        kn["posts"], kn["status"] = search_keenable(args.query, args.count)
+        kn_done.set()
+
+    # The optional Keenable leg only joins the wait set when enabled, so
+    # default runs keep exactly the same timing as before.
+    index_events = [sx_done, ex_done, dd_done, sp_done, tv_done, yu_done]
+    if kn_on:
+        index_events.append(kn_done)
+        threading.Thread(target=_kn_leg, daemon=True).start()
+
     threading.Thread(target=_sx_leg, daemon=True).start()
     threading.Thread(target=_nt_leg, daemon=True).start()
     threading.Thread(target=_ex_leg, daemon=True).start()
@@ -3682,13 +3781,9 @@ def cmd_search(args):
     index_ready_at = None
     early_at = None
     while time.time() - t0 < 80:
-        if (nt_done.is_set() and sx_done.is_set() and ex_done.is_set()
-                and dd_done.is_set() and sp_done.is_set()
-                and tv_done.is_set() and yu_done.is_set()):
+        if nt_done.is_set() and all(e.is_set() for e in index_events):
             break
-        if (sx_done.is_set() and ex_done.is_set() and dd_done.is_set()
-                and sp_done.is_set() and tv_done.is_set()
-                and yu_done.is_set()):
+        if all(e.is_set() for e in index_events):
             # Index legs settled; give Nitter a short grace to land a
             # full-match before answering from the index alone.
             if index_ready_at is None:
@@ -3698,11 +3793,10 @@ def cmd_search(args):
         # Early return: do not let the slowest leg hold results
         # hostage once enough are already in hand (pending legs are
         # noted as timeout below, same as the 80s cap path).
-        index_done = sum(e.is_set() for e in
-                         (sx_done, ex_done, dd_done, sp_done, tv_done, yu_done))
+        index_done = sum(e.is_set() for e in index_events)
         if index_done >= 3:
             ids = set()
-            for leg in (nt, sx, dd, sp, tv, yu, ex):
+            for leg in (nt, sx, dd, sp, tv, yu, kn, ex):
                 for p in leg.get("posts") or []:
                     if p.get("id"):
                         ids.add(p["id"])
@@ -3750,6 +3844,13 @@ def cmd_search(args):
         leg_notes.append(f"{_leg_label('you', _ddg_tor_addr())}({yu['status']})")
     elif not yu_done.is_set():
         leg_notes.append(f"{_leg_label('you', _ddg_tor_addr())}(timeout)")
+    if kn.get("posts"):
+        buckets.append(kn["posts"])
+        leg_notes.append(f"{_leg_label('keenable', _ddg_tor_addr())}={len(kn['posts'])}")
+    elif kn.get("status") in ("429", "nostatus", "fail", "empty"):
+        leg_notes.append(f"{_leg_label('keenable', _ddg_tor_addr())}({kn['status']})")
+    elif kn_on and not kn_done.is_set():
+        leg_notes.append(f"{_leg_label('keenable', _ddg_tor_addr())}(timeout)")
     if ex.get("posts"):
         buckets.append(ex["posts"])
         leg_notes.append(f"exa={len(ex['posts'])}")
@@ -4383,6 +4484,15 @@ def cmd_status(args):
         posts, st = search_you("bitcoin", 3)
         return bool(posts), f"{len(posts)} x.com results keyless via Tor" if posts else f"leg status={st}"
     probe("you-search", you_probe)
+    if _keenable_enabled():
+        def keenable_probe():
+            posts, st = search_keenable("AI agents", 3)
+            mode = "keyed" if os.environ.get("XKIT_KEENABLE_API_KEY") else "keyless"
+            return bool(posts), (f"{len(posts)} x.com results {mode}" if posts
+                                 else f"leg status={st}")
+        probe("keenable-search", keenable_probe)
+    else:
+        jobs.append((None, "SKIP keenable-search          XKIT_KEENABLE not set (optional channel)"))
     def pool_probe():
         meta = _nitter_refresh_pool()
         cands = meta.get("candidates") or []
