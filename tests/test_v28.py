@@ -54,9 +54,15 @@ class EarlyReturnTest(unittest.TestCase):
         self.assertFalse(xkit._search_early_return(49, 20, 5, 13))
 
     def test_slow_leg_timeout(self):
-        self.assertTrue(xkit._search_early_return(20, 20, 3, 36))
-        self.assertFalse(xkit._search_early_return(19, 20, 3, 36))
-        self.assertFalse(xkit._search_early_return(20, 20, 3, 34))
+        # Hedged deadline (2026-12-18 bailian): slow-leg cutoff
+        # 35s -> 25s, plus 4 settled index legs with 2x surplus
+        # returns at 15s.
+        self.assertTrue(xkit._search_early_return(20, 20, 3, 26))
+        self.assertFalse(xkit._search_early_return(19, 20, 3, 26))
+        self.assertFalse(xkit._search_early_return(20, 20, 3, 24))
+        self.assertTrue(xkit._search_early_return(40, 20, 4, 15))
+        self.assertFalse(xkit._search_early_return(40, 20, 4, 14))
+        self.assertFalse(xkit._search_early_return(39, 20, 4, 15))
 
     def test_no_false_trigger_early(self):
         self.assertFalse(xkit._search_early_return(10, 20, 6, 3))

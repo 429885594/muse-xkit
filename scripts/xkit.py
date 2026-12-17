@@ -1090,6 +1090,13 @@ def scrape_fxembed(handle, count, include_replies, meta=None,
         # channel label state the recovered number; returned may
         # exceed requested by that many.
         posts.sort(key=lambda s: _status_ts(s) or 0, reverse=True)
+        # Cap recovered extras (2026-12-18 bailian): media pages are
+        # 50 wide, so count=10 returned 87 posts for @OpenAI. Keep
+        # the newest extras, at most max(10, count) of them.
+        extras.sort(key=lambda s: _status_ts(s) or 0, reverse=True)
+        extras = extras[:max(10, count)]
+        if meta is not None:
+            meta["media_recovered"] = len(extras)
         merged = posts[:count] + extras
         merged.sort(key=lambda s: _status_ts(s) or 0, reverse=True)
         if meta is not None:
@@ -3830,13 +3837,21 @@ def _search_early_return(unique, count, index_done, elapsed,
     but only once Nitter has settled too — its full-match leg
     carries the freshest posts and cutting it cost 20% of results
     in paired testing (2026-12-13, "Claude Code" 70 -> 56);
-    (c) 35s slow-leg timeout with at least `count` in hand."""
+    (c) hedged deadline: 4+ index legs settled with 2x surplus
+    after 15s, or 25s slow-leg timeout with at least `count`
+    in hand (2026-12-18 bailian)."""
     if unique >= count * 3 + 10:
         return True
     if (nitter_done and index_done >= 5 and unique >= count * 2 + 10
             and elapsed >= 12):
         return True
-    if elapsed >= 35 and unique >= count:
+    # Hedged deadline (2026-12-18 bailian): four index legs settled
+    # with double the requested surplus is enough; waiting on the
+    # slowest legs (often a hanging index leg, not Nitter) was the
+    # measured 27-33s tail for count=5 searches.
+    if index_done >= 4 and unique >= count * 2 and elapsed >= 15:
+        return True
+    if elapsed >= 25 and unique >= count:
         return True
     return False
 
@@ -3942,6 +3957,23 @@ def cmd_search(args):
         am["posts"], am["status"] = search_aimlapi(args.query, args.count)
         am_done.set()
 
+    fx = {}
+    fx_done = threading.Event()
+
+    def _fx_leg():
+        # Hedged FxEmbed search (2026-12-18 bailian): previously this
+        # leg ran only sequentially after every other leg failed,
+        # adding its full latency to the worst case. Run it in
+        # parallel as a low-priority bucket instead.
+        try:
+            d = http_json(f"{FX2}/search?{urllib.parse.urlencode({'q': args.query, 'count': args.count})}", timeout=15)
+            res = d.get("results") or []
+            fx["posts"] = [_fx_search_post(it.get("status") or it) for it in res]
+            fx["status"] = "ok" if fx["posts"] else "empty"
+        except Exception:
+            fx["posts"], fx["status"] = [], "fail"
+        fx_done.set()
+
     # The optional Keenable / AI/ML API legs only join the wait set when
     # enabled, so default runs keep exactly the same timing as before.
     index_events = [sx_done, ex_done, dd_done, sp_done, tv_done, yu_done]
@@ -3959,6 +3991,7 @@ def cmd_search(args):
     threading.Thread(target=_sp_leg, daemon=True).start()
     threading.Thread(target=_tv_leg, daemon=True).start()
     threading.Thread(target=_yu_leg, daemon=True).start()
+    threading.Thread(target=_fx_leg, daemon=True).start()
     index_ready_at = None
     early_at = None
     while time.time() - t0 < 80:
@@ -3977,7 +4010,7 @@ def cmd_search(args):
         index_done = sum(e.is_set() for e in index_events)
         if index_done >= 3:
             ids = set()
-            for leg in (nt, sx, dd, sp, tv, yu, kn, am, ex):
+            for leg in (nt, sx, dd, sp, tv, yu, kn, am, ex, fx):
                 for p in leg.get("posts") or []:
                     if p.get("id"):
                         ids.add(p["id"])
@@ -4046,6 +4079,9 @@ def cmd_search(args):
         leg_notes.append(f"exa({ex['status']})")
     elif not ex_done.is_set():
         leg_notes.append("exa(timeout)")
+    if fx.get("posts"):
+        buckets.append(fx["posts"])
+        leg_notes.append(f"fxsearch={len(fx['posts'])}")
     if nt.get("posts") and not nt.get("full"):
         buckets.append(nt["posts"])
         leg_notes.append(f"nitter({nt['host']},decomposed partial-match)={len(nt['posts'])}")
@@ -4061,7 +4097,7 @@ def cmd_search(args):
             merged.append(p)
     merged = merged[:args.count * 3 + 10]
     if merged:
-        enriched = _enrich_stats(merged)
+        enriched = _enrich_stats(merged, budget=3.0 if early_at is not None else 7.0)
         if enriched:
             leg_notes.append(f"fxstats={enriched}")
         if detect_lang(args.query) == "zh":
