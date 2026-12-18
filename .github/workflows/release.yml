@@ -1,0 +1,33 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/release-notes-v*.md"
+      - ".github/workflows/release.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create GitHub Release for each notes file missing one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for notes in .github/release-notes-v*.md; do
+            tag="$(basename "$notes" .md)"
+            tag="${tag#release-notes-}"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              echo "release $tag already exists, skip"
+            else
+              gh release create "$tag" --title "muse-xkit $tag" --notes-file "$notes" --verify-tag
+              echo "created release $tag"
+            fi
+          done
