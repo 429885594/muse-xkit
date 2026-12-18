@@ -9,7 +9,7 @@ description: Read X (Twitter) without an API key or account cookies — read pos
 
 ## 安装
 
-要求 Python 3.8+、curl，无第三方依赖。
+要求 Python 3.9+、curl，无第三方依赖。
 
 ```bash
 git clone https://github.com/Jonnyhlkw/muse-xkit.git ~/workspace/custom-skills/muse-xkit

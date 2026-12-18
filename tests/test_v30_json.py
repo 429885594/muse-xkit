@@ -41,6 +41,23 @@ class EnvelopeTests(unittest.TestCase):
         code,d,_=self.run_json("search",fn)
         self.assertEqual(d["posts"],[{"id":"1"}]); self.assertEqual(d["channel"],"fx")
         self.assertEqual(d["command"],"search")
+    def test_channel_line_on_stderr_captured(self):
+        def fn(a):
+            print(json.dumps({"query":"q","via":"merged[x]","posts":[]}))
+            print("[xkit] nitter: no instance",file=sys.stderr)
+            print("[xkit] channel=merged-search elapsed=2.5s",file=sys.stderr)
+        code,d,err=self.run_json("search",fn)
+        self.assertEqual(d["channel"],"merged-search"); self.assertEqual(d["elapsed_seconds"],2.5)
+        self.assertEqual(err.count("channel=merged-search"),1)
+        self.assertIn("nitter: no instance",err)
+    def test_status_channel_not_null(self):
+        def fn(a): print("OK   fxembed  fine")
+        _,d,_=self.run_json("status",fn)
+        self.assertEqual(d["channel"],"health-matrix")
+    def test_unexpected_exception_still_json(self):
+        def fn(a): raise RuntimeError("boom")
+        code,d,_=self.run_json("read",fn)
+        self.assertEqual(code,1); self.assertFalse(d["ok"]); self.assertIn("boom",d["error"])
     def test_status_probes_structured(self):
         def fn(a): print("OK   fxembed  fine"); print("DOWN nitter   dead")
         _,d,_=self.run_json("status",fn)
