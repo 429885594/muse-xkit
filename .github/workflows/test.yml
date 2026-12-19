@@ -1,0 +1,24 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    # Run inside the official Python images: setup-python no longer
+    # ships 3.9 for the current ubuntu-latest image, and pyproject
+    # still promises requires-python >= 3.9.
+    container: python:${{ matrix.python }}-slim
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile check
+        run: python -m py_compile scripts/xkit.py mcp/server.py
+      - name: Offline unit tests
+        run: python -m unittest discover -s tests -v
