@@ -46,7 +46,7 @@ class SearchUsersBudget(unittest.TestCase):
     def run_cmd(self, nitter=_hang, ddg=_hang, searxng=_hang, fx=_hang):
         out = io.StringIO()
         with mock.patch.object(xkit, "_search_users_nitter", lambda q, t: nitter()), \
-             mock.patch.object(xkit, "_search_users_ddg", lambda q: ddg()), \
+             mock.patch.object(xkit, "_search_users_ddg", lambda q, *a: ddg()), \
              mock.patch.object(xkit, "_search_users_searxng", lambda q: searxng()), \
              mock.patch.object(xkit, "_search_users_fxembed", lambda q: fx()), \
              contextlib.redirect_stdout(out), \
@@ -123,6 +123,38 @@ class NitterUsersLeg(unittest.TestCase):
         self.assertEqual([u["screen_name"] for u in users], ["jack"])
         self.assertLess(dt, 1.0)
         self.assertEqual(tried, ["live.example:200"])
+
+
+class DdgUsersDeadline(unittest.TestCase):
+
+    def test_no_attempt_with_under_one_second_left(self):
+        calls = []
+        with mock.patch.object(xkit, "_ddg_fetch",
+                               lambda *a, **k: calls.append(k) or (202, "")):
+            self.assertEqual(
+                xkit._search_users_ddg("jack", deadline=time.time() + 0.5), [])
+        self.assertEqual(calls, [])
+
+    def test_attempt_timeout_capped_by_time_left(self):
+        calls = []
+
+        def fake(url, cred=None, timeout=20):
+            calls.append(timeout)
+            return 202, ""  # bot challenge -> retry
+        with mock.patch.object(xkit, "_ddg_fetch", fake):
+            xkit._search_users_ddg("jack", deadline=time.time() + 4)
+        self.assertTrue(calls)
+        self.assertTrue(all(t <= 4 for t in calls), calls)
+
+    def test_without_deadline_keeps_10s_attempts(self):
+        calls = []
+
+        def fake(url, cred=None, timeout=20):
+            calls.append(timeout)
+            return 202, ""
+        with mock.patch.object(xkit, "_ddg_fetch", fake):
+            xkit._search_users_ddg("jack")
+        self.assertEqual(calls, [10, 10, 10])
 
 
 if __name__ == "__main__":

@@ -1697,15 +1697,27 @@ def _parse_ddg_users(html_text):
     return sorted(bag.values(), key=lambda u: -u["_score"])
 
 
-def _search_users_ddg(query):
-    """DDG html leg for accounts; circuit-rotation on bot challenge."""
+def _search_users_ddg(query, deadline=None):
+    """DDG html leg for accounts; circuit-rotation on bot challenge.
+
+    `deadline` (time.time() value) caps the retries: each attempt gets
+    at most the time left, and none starts with under 1s left, so an
+    abandoned leg stops retrying once search-users has returned
+    instead of spending up to 3x10s in the background.
+    """
     if os.environ.get("XKIT_DDG", "1") == "0":
         return []
     url = ("https://html.duckduckgo.com/html/?q="
            + urllib.parse.quote("site:x.com " + query))
     for attempt in range(3):
+        timeout = 10
+        if deadline is not None:
+            left = deadline - time.time()
+            if left < 1:
+                return []
+            timeout = round(min(timeout, left), 1)
         cred = None if attempt == 0 else os.urandom(4).hex()
-        code, text = _ddg_fetch(url, cred=cred, timeout=10)
+        code, text = _ddg_fetch(url, cred=cred, timeout=timeout)
         if code == 200 and 'class="result__a"' in text:
             return _parse_ddg_users(text)
         if code == 202 or "bots use DuckDuckGo" in text:
@@ -1837,7 +1849,7 @@ def cmd_search_users(args):
         sys.exit(2)
     tried = []
     legs = {"nitter-users": lambda: _search_users_nitter(query, tried),
-            "ddg-users": lambda: _search_users_ddg(query),
+            "ddg-users": lambda: _search_users_ddg(query, deadline),
             "searxng-users": lambda: _search_users_searxng(query),
             "fxembed-profile": lambda: _search_users_fxembed(query)}
     merged, channels = {}, []
