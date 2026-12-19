@@ -1751,7 +1751,8 @@ def _search_users_nitter(query, tried):
     direct 15s + Tor retry). Parallel + 6s/6s caps bound the leg at
     ~12s worst case; first healthy instance with users wins.
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import queue
+    import threading
     hosts = [h for h in _nitter_pool_ordered()[:6]
              if _valid_nitter_host(h)]
     if not hosts:
@@ -1763,18 +1764,35 @@ def _search_users_nitter(query, tried):
         code, text = _curl_get(url, timeout=6, tor_timeout=6)
         return host, code, text
 
-    users = []
-    with ThreadPoolExecutor(max_workers=len(hosts)) as ex:
-        futs = [ex.submit(probe, h) for h in hosts]
-        for fut in as_completed(futs):
-            try:
-                host, code, text = fut.result()
-            except Exception:
-                continue
-            tried.append(f"{host}:{code or 'down'}")
-            if code == 200 and not users:
-                users = _parse_nitter_users(text)
-    return users
+    # First healthy instance with users wins; the rest are abandoned
+    # (daemon threads, curl -m bounds each). The old executor `with`
+    # joined all six probes, so one live host still paid for the
+    # slowest dead one (up to 12s).
+    results = queue.Queue()
+
+    def _run(host):
+        try:
+            results.put(probe(host))
+        except Exception:
+            results.put((host, 0, ""))
+
+    for h in hosts:
+        threading.Thread(target=_run, args=(h,), daemon=True).start()
+    end = time.time() + 13  # 6s direct + 6s Tor + slack
+    for _ in hosts:
+        left = end - time.time()
+        if left <= 0:
+            break
+        try:
+            host, code, text = results.get(timeout=left)
+        except queue.Empty:
+            break
+        tried.append(f"{host}:{code or 'down'}")
+        if code == 200:
+            users = _parse_nitter_users(text)
+            if users:
+                return users
+    return []
 
 
 def _search_users_fxembed(query):
@@ -1796,6 +1814,10 @@ def _search_users_fxembed(query):
              "_score": 100}]
 
 
+_SEARCH_USERS_BUDGET = 25.0  # hard wall-clock cap, seconds
+_SEARCH_USERS_GRACE = 8.0    # once any users are in, wait this long for richer legs
+
+
 def cmd_search_users(args):
     """Search accounts: Nitter/DDG/SearXNG/FxEmbed legs in parallel.
 
@@ -1805,7 +1827,8 @@ def cmd_search_users(args):
     return once a rich leg lands or any users + 8s grace passed;
     hard budget 25s. Channel line names contributing legs.
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import queue
+    import threading
     t0 = time.time()
     count = max(1, min(50, args.count))
     query = args.query.strip()
@@ -1818,44 +1841,57 @@ def cmd_search_users(args):
             "searxng-users": lambda: _search_users_searxng(query),
             "fxembed-profile": lambda: _search_users_fxembed(query)}
     merged, channels = {}, []
-    deadline = t0 + 25
-    with ThreadPoolExecutor(max_workers=len(legs)) as ex:
-        fut_leg = {ex.submit(fn): name for name, fn in legs.items()}
-        pending = set(fut_leg)
-        while pending:
-            wait = max(0.1, deadline - time.time())
-            done_any = False
-            for fut in as_completed(pending, timeout=wait):
-                done_any = True
-                pending.discard(fut)
-                name = fut_leg[fut]
-                try:
-                    batch = fut.result() or []
-                except Exception:
-                    batch = []
-                if batch:
-                    channels.append(name)
-                    for u in batch:
-                        key = u["screen_name"].lower()
-                        cur = merged.get(key)
-                        if cur is None:
-                            merged[key] = dict(u)
-                        else:
-                            cur["_score"] = (cur.get("_score", 0)
-                                             + u.get("_score", 0))
-                            for f in ("name", "description"):
-                                if u.get(f) and not cur.get(f):
-                                    cur[f] = u[f]
-                            cur["verified"] = (cur.get("verified")
-                                               or u.get("verified"))
-                # Early return: Nitter (richest) landed, or any users
-                # and the 8s grace for richer legs has passed.
-                if merged and (name == "nitter-users"
-                               or time.time() - t0 >= 8):
-                    pending = set()
-                    break
-            if not done_any or time.time() >= deadline:
-                break
+    deadline = t0 + _SEARCH_USERS_BUDGET
+    grace_at = t0 + _SEARCH_USERS_GRACE
+    # Daemon threads + a queue, not a ThreadPoolExecutor in a `with`:
+    # the executor's exit joined every leg, so a slow leg (DDG 3x10s)
+    # held the command past the 25s budget; as_completed(timeout=)
+    # also raised TimeoutError uncaught, losing results already in
+    # hand; and the 8s grace was only rechecked when another leg
+    # finished, so one fast hit waited for the full budget. Measured
+    # 40s + traceback with one instant leg and three hung ones.
+    results = queue.Queue()
+
+    def _run(name, fn):
+        try:
+            batch = fn() or []
+        except Exception:
+            batch = []
+        results.put((name, batch))
+
+    for name, fn in legs.items():
+        threading.Thread(target=_run, args=(name, fn), daemon=True,
+                         name=f"xkit-{name}").start()
+    pending = len(legs)
+    while pending:
+        now = time.time()
+        # Wake at the grace point once there is something to return.
+        until = min(deadline, grace_at) if merged else deadline
+        if now >= until:
+            break
+        try:
+            name, batch = results.get(timeout=until - now)
+        except queue.Empty:
+            continue  # loop re-evaluates: grace passed or budget spent
+        pending -= 1
+        if batch:
+            channels.append(name)
+            for u in batch:
+                key = u["screen_name"].lower()
+                cur = merged.get(key)
+                if cur is None:
+                    merged[key] = dict(u)
+                else:
+                    cur["_score"] = (cur.get("_score", 0)
+                                     + u.get("_score", 0))
+                    for f in ("name", "description"):
+                        if u.get(f) and not cur.get(f):
+                            cur[f] = u[f]
+                    cur["verified"] = (cur.get("verified")
+                                       or u.get("verified"))
+        # Nitter is the richest leg: return as soon as it lands users.
+        if merged and name == "nitter-users":
+            break
     users = sorted(merged.values(),
                    key=lambda u: -u.get("_score", 0))[:count]
     if not users:
