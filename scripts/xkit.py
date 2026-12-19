@@ -4883,25 +4883,55 @@ def _run_json(args):
     if code: sys.exit(code)
 
 
-def main():
+# One row per subcommand: (name, handler, [(flags, kwargs), ...]).
+# Every command also gets --json, added in _build_parser.
+_COUNT = (("--count",), {"type": int, "default": 20})
+_COMMANDS = [
+    ("read", "cmd_read", [(("url",), {}),
+                          (("--media",), {"action": "store_true"})]),
+    ("comments", "cmd_comments", [(("url",), {}), _COUNT,
+                                  (("--pages",), {"type": int, "default": 5})]),
+    ("scrape", "cmd_scrape", [(("handle",), {}), _COUNT,
+                              (("--include-replies",), {"action": "store_true"})]),
+    ("search", "cmd_search", [(("query",), {}),
+                              (("--count",), {"type": int, "default": 10})]),
+    ("trends", "cmd_trends", [(("--region",), {"default": ""}), _COUNT,
+                              (("--state",), {"default": None})]),
+    ("hot", "cmd_hot", [(("platform",), {"nargs": "?", "default": "weibo"}), _COUNT]),
+    ("watch", "cmd_watch", [(("keywords",), {"nargs": "+"}), _COUNT,
+                            (("--state",), {"default": None})]),
+    ("status", "cmd_status", []),
+    ("user", "cmd_user", [(("handle",), {})]),
+    ("followers", "cmd_followers", [(("handle",), {}), _COUNT]),
+    ("following", "cmd_following", [(("handle",), {}), _COUNT]),
+    ("thread", "cmd_thread", [(("url",), {}),
+                              (("--count",), {"type": int, "default": 50})]),
+    ("media", "cmd_media", [(("target",), {"help": "post link/id, or @handle for recent media posts"}),
+                            _COUNT,
+                            (("--download",), {"default": None, "metavar": "DIR"})]),
+    ("search-users", "cmd_search_users", [(("query",), {}),
+                                          (("--count",), {"type": int, "default": 10})]),
+    ("batch", "cmd_batch", [(("file",), {"help": "file with one post link per line, or - for stdin"}),
+                            (("--delay",), {"type": float, "default": 0.5})]),
+]
+
+
+def _build_parser():
     ap = argparse.ArgumentParser(prog="xkit")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("read"); p.add_argument("url"); p.add_argument("--media", action="store_true"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_read)
-    p = sub.add_parser("comments"); p.add_argument("url"); p.add_argument("--count", type=int, default=20); p.add_argument("--pages", type=int, default=5); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_comments)
-    p = sub.add_parser("scrape"); p.add_argument("handle"); p.add_argument("--count", type=int, default=20); p.add_argument("--include-replies", action="store_true"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_scrape)
-    p = sub.add_parser("search"); p.add_argument("query"); p.add_argument("--count", type=int, default=10); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_search)
-    p = sub.add_parser("trends"); p.add_argument("--region", default=""); p.add_argument("--count", type=int, default=20); p.add_argument("--state", default=None); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_trends)
-    p = sub.add_parser("hot"); p.add_argument("platform", nargs="?", default="weibo"); p.add_argument("--count", type=int, default=20); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_hot)
-    p = sub.add_parser("watch"); p.add_argument("keywords", nargs="+"); p.add_argument("--count", type=int, default=20); p.add_argument("--state", default=None); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_watch)
-    p = sub.add_parser("status"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_status)
-    p = sub.add_parser("user"); p.add_argument("handle"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_user)
-    p = sub.add_parser("followers"); p.add_argument("handle"); p.add_argument("--count", type=int, default=20); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_followers)
-    p = sub.add_parser("following"); p.add_argument("handle"); p.add_argument("--count", type=int, default=20); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_following)
-    p = sub.add_parser("thread"); p.add_argument("url"); p.add_argument("--count", type=int, default=50); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_thread)
-    p = sub.add_parser("media"); p.add_argument("target", help="post link/id, or @handle for recent media posts"); p.add_argument("--count", type=int, default=20); p.add_argument("--download", default=None, metavar="DIR"); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_media)
-    p = sub.add_parser("search-users"); p.add_argument("query"); p.add_argument("--count", type=int, default=10); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_search_users)
-    p = sub.add_parser("batch"); p.add_argument("file", help="file with one post link per line, or - for stdin"); p.add_argument("--delay", type=float, default=0.5); p.add_argument("--json", action="store_true"); p.set_defaults(fn=cmd_batch)
-    args = ap.parse_args()
+    for name, handler, specs in _COMMANDS:
+        p = sub.add_parser(name)
+        for flags, kwargs in specs:
+            p.add_argument(*flags, **kwargs)
+        p.add_argument("--json", action="store_true")
+        # Resolve the handler at parse time so tests that patch
+        # xkit.cmd_* still take effect.
+        p.set_defaults(fn=globals()[handler])
+    return ap
+
+
+def main(argv=None):
+    args = _build_parser().parse_args(argv)
     _validate_positive("count", getattr(args, "count", None))
     _validate_positive("pages", getattr(args, "pages", None))
     if getattr(args, "json", False):
